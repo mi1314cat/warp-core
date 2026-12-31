@@ -1,6 +1,6 @@
 # warp-core
 
-独立 WARP 落地模块（0.3.2）。其他项目只调用 CLI，不改其他项目脚本。
+独立 WARP 落地模块（0.5.1）。其他项目只调用 CLI，不改其他项目脚本。
 
 红线：只生成内核内出站/endpoint 与路由/DNS 规则片段；不改系统默认路由、iptables、DNS；
 不碰入站与 SSH。WARP 只影响标记节点的出站，入站（含 v4/v6）不受影响。
@@ -107,3 +107,76 @@ warp-core status --json   # data.registered=true = 已注册可生成片段
 ```
 检测不到命令或 capabilities 失败即视为未安装，走第 1/2 条降级；
 已安装未注册时先 `warp-core register` 再生成片段。
+
+## rotate 换 IP（0.5.1）
+诚实口径：换 IP 是在接入点决定的小池子里重抽，**不保证新 IP、不换地区、
+不保证信誉干净，存量连接可能断开**。三档顺序：tier-0 会话重启（经 socks
+监督进程 feeder 重启，零注册配额，无 feeder 明说跳过）→ standby 现货池 →
+旁路重注册候选探活（合格才切换，失败旧凭据不动）。Plus 注册后立即绑
+license 再探活验 `warp=plus`，免费 license 不重绑（防并回旧父账号）。
+```bash
+warp-core rotate --probe-socks 127.0.0.1:40021 --json   # 默认 pool_first
+warp-core rotate --restart-only --json                  # 只重启会话重抽
+warp-core rotate --no-restart --source fresh_only --json
+warp-core rotate --dry-run --json                       # 只看计划/期望成功率
+warp-core rotate --async --idempotency-key K --json     # 异步+幂等
+warp-core operation <operation_id> --json               # 查异步状态
+warp-core pool status|refill|prune --json               # standby 池
+warp-core manifest --json                               # 四内核跟随契约
+warp-core ack --kernel xray --generation N --json       # 消费方回 ack
+warp-core tools --json                                  # MCP 工具契约
+```
+- 同 IP 默认不接受切换（`--no-require-ip-change` 可关）；`--avoid-ips` 硬过滤、
+  `--prefer-loc/--prefer-colo` 软偏好永不承诺、`--probe-url` 测目标站可达。
+- **结果字段语义（调用方必读）**：判断换 IP 成败以 `result`/`ip_changed` 为准；
+  身份是否已换看 `identity_rotated`（与 `identity_changed` 恒一致）。
+  `rotated` 仅保留兼容，表示执行了切换动作（换身份或 tier-0 会话重启），
+  **不等于 IP 已变**——`rotated=true` 可与 `result=unchanged`/`ip_changed=false`
+  并存（换了身份但出口 IP 没变），不要只看 `rotated` 判成功。
+- 限频：冷却分级（现注册 600s/现货 120s/未变失败 1800s）；429 退避
+  60→180→600→1800+jitter，Retry-After 不封顶截断（服务器说等多久等多久）；日注册预算默认 24；
+  `--force` 只绕冷却，永不绕 429/预算/锁。已知池探尽提前停报
+  `pool_exhausted_known_ips`，不再烧额度。
+- standby 池免费预注册 3、Plus 1（多内核共用一 license 时槽位满，降级现注册）；
+  补池每次 1 个、间隔 10–20min 抖动，**无常驻守护**，靠 `pool refill`
+  手动/cron 触发，状态文件记录下次可补时间。凭据目录 700 文件 600，
+  manifest 与凭据分离且不含 account_id 原文。
+- 切换后旧账号延迟注销（默认回滚窗口 86400s，`--old-delete-grace 0` 立即，
+  `--keep-old` 保留），到期由下次命令/状态检查触发；备份保留 1 代。
+- 四内核跟随：非密 manifest+generation+ack 文件契约（`--drain-seconds`），
+  socks 监督进程 make-before-break（新 feeder 备用端口探活后翻转，失败保留旧）。
+  manifest 在 feeder 翻转后最终复测完成才一次性写入，一次切换 generation
+  只增 1（复测 IP 与候选探活 IP 不同也不双增），ack 按该 generation 回执。
+- 注册指纹已同步 wgcf v0a5641 世代常量与 TLS1.2-only+2 套件+ALPN http/1.1；
+  Python ssl 无法复刻官方 App 的 uTLS ClientHello（JA3 仍不同），这是无
+  第三方依赖下的上限，低频首发 429 先怀疑指纹漂移停刷。常量可用
+  `WARP_CORE_CF_API_BASE/API_VERSION/CLIENT_VERSION/USER_AGENT` env 覆盖。
+- 审计日志 `state/audit.log.jsonl`（600），不记私钥/license/token/reserved/
+  account_id 原文与目标完整 URL。
+
+## 0.5.1 严格审核修复（bump 理由）
+0.5.0 严格审核发现多处绕门/静默降级/假成功口径，0.5.1 逐条修复：
+- `register --force` 与 rotate 共用 429/日预算/冷却门+同一把 flock+备份+
+  manifest+旧账号延迟注销（`--force` 只同意覆盖，冷却另加
+  `--bypass-cooldown` 明说才绕）。
+- tier-0/pool 现货/fresh 三档统一裁决：target_ip/probe-url/avoid/同 IP/
+  prefer_loc_required/Plus 降级同口径；prefer 未加 required 是软偏好只排序标注。
+- Plus 回读失败不静默降级：finish 以探活 `warp=plus` 回写 account_type；
+  `license` 回读不到报未确认不报已绑定。所有 CF API 429（bind/delete/prune/
+  register/pool）统一记退避并立停当次操作；Plus 设备上限分类
+  `PLUS_DEVICE_LIMIT` 立停不烧候选。
+- 延迟注销多条目队列：成功才移除、失败保留记 attempts/last_error、
+  队列损坏报错；状态/池文件损坏报错不静默重置预算/429/generation。
+- ack/operation 路径白名单；`--expect-ack sing-box,xray` 期望集合
+  status=ok 才算过（给了未给 ack-timeout 默认等 30s；不给不等待并明说
+  `ack_waited=false`）；partial 不排旧账号注销、error_code 用
+  FOLLOW_ACK_TIMEOUT/FAILED 不再谎报回滚。
+- final probe 未过/Plus 降 on 降级 partial+警告，不报 changed；
+  pool 探活失败不入池占位、复探回写 entry、bind 成败回写池文件；
+  pool 现货最终 IP 未变明说现货已消耗。
+- 并发：flock 全程持有不偷锁（rotate/pool/register/license/import 同锁），
+  落盘 fsync+唯一 tmp，幂等记录锁内落盘+参数哈希（同键不同参数报错），
+  generation 取 state/manifest 最大值+1 不复用。
+- 参数硬上限校验（负数/超限/0 静默改义报错）；dry-run 查阻断项并认幂等键；
+  status 不回显 reserved；tried/审计只记目标 host 不记完整 URL/account_id；
+  tier-0 瞬时探活重试且冷却降级 120s；probe/socks runtime 私钥配置探活后删。

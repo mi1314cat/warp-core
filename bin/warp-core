@@ -5,19 +5,44 @@
 片段纯净原则: fragment 内只放内核配置字段, 说明/合并要求放信封 data.notes/requires,
 消费者整段合并 fragment 不会被未知字段卡住。
 """
-import argparse, base64, json, os, re, shutil, socket, subprocess, sys, time
-import urllib.request, urllib.error
+import argparse, base64, contextlib, fcntl, gzip, hashlib, http.client, json, os, random, re, shutil, socket, ssl, subprocess, sys, time
+import urllib.request, urllib.error, urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.3.2"
-CF_API = "https://api.cloudflareclient.com/v0a2158/reg"
-CF_VER = "a-6.10-2158"
+VERSION = "0.5.1"
+# 注册指纹同步 wgcf 现行 v0a5641 世代(2026-12-31 只读核查其 api.go 常量):
+# API 路径/UA/CF-Client-Version/Content-Type/Connection/Accept-Encoding/
+# 注册体字段与 TLS1.2-only+2 套件+ALPN http/1.1 均已对齐; 但 Python ssl
+# 无法复刻官方 App 的 uTLS ClientHello(JA3/JA4 扩展顺序与值仍不同),
+# 这是无第三方依赖下的指纹上限, 低频首发 429 应先怀疑指纹漂移停刷。
+# 常量可经 env 覆盖(官方改版时先改这里): WARP_CORE_CF_API_BASE /
+# WARP_CORE_CF_API_VERSION / WARP_CORE_CF_CLIENT_VERSION / WARP_CORE_CF_USER_AGENT
+CF_API_BASE = "https://api.cloudflareclient.com"
+CF_API_VERSION = "v0a5641"
+CF_API = f"{CF_API_BASE}/{CF_API_VERSION}/reg"
+CF_VER = "a-6.38.9-5641"
+CF_UA = "1.1.1.1/6.38.9-5641 (Android 16.0.0)"
+def cf_api():
+    base = os.environ.get("WARP_CORE_CF_API_BASE", CF_API_BASE).rstrip("/")
+    ver = os.environ.get("WARP_CORE_CF_API_VERSION", CF_API_VERSION)
+    return f"{base}/{ver}/reg"
 CF_PEER = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
 CF_ENDPOINT = "engage.cloudflareclient.com:2408"
 KERNELS = ["sing-box", "xray", "mihomo", "hy2"]
 
 class CredError(Exception):
+    def __init__(self, msg, status=None, retry_after=None):
+        super().__init__(msg); self.status = status; self.retry_after = retry_after
+
+class LockBusy(Exception):
     pass
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+def _validate_safe_id(value, what="id"):
+    if not isinstance(value, str) or not _SAFE_ID_RE.match(value):
+        raise CredError(f"{what} 不合法(只允许字母/数字/下划线/连字符): {value!r}")
+    return value
 
 def home():
     return Path(os.environ.get("WARP_CORE_HOME", "/root/catmi/warp-core"))
@@ -38,17 +63,31 @@ def load_creds():
     return c
 
 def _write_600(path, text):
-    # 父目录须已存在: 不自动建目录, 避免路径打错被静默掩盖
+    # 父目录须已存在: 不自动建目录, 避免路径打错被静默掩盖。
+    # tmp 名唯一(pid+随机)防并发互踩; fsync 文件+目录防掉电丢/半写。
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{random.getrandbits(48):012x}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, text.encode())
+        data = text.encode()
+        while data:
+            n = os.write(fd, data); data = data[n:]
+        os.fsync(fd)
     finally:
         os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    try:
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try: tmp.unlink()
+        except OSError: pass
+        raise
 
 def save_creds(c):
     p = cred_path(); p.parent.mkdir(parents=True, exist_ok=True)
@@ -130,29 +169,103 @@ def gen_keypair():
     return (base64.b64encode(bytes(b)).decode(),
             base64.b64encode(pub.to_bytes(32, "little")).decode())
 
+def _cf_tls_context():
+    # 仅 API 请求: TLS1.2-only + 官方 App 同款 2 套件 + ALPN http/1.1。
+    # JA3 仍与 uTLS 复刻版不同(扩展集/顺序由 Python ssl 决定), 明说上限。
+    # 必须 create_default_context 加载系统 CA; 裸 SSLContext 不加载,
+    # 校验必失败 unable to get local issuer certificate(RN 实测)。
+    ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.set_ciphers("ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384")
+    except ssl.SSLError:
+        pass
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+def _parse_retry_after(v):
+    if not v:
+        return None
+    try:
+        return max(0, int(v))
+    except ValueError:
+        try:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(v)
+            return max(0, int(dt.timestamp() - time.time()))
+        except Exception:
+            return None
+
 def cf_request(method, url, body=None, token=None):
-    req = urllib.request.Request(url, method=method)
-    req.add_header("User-Agent", "okhttp/3.12.1")
-    req.add_header("CF-Client-Version", CF_VER)
+    """官方客户端 API 请求: http.client 规范头大小写 + gzip 解压。
+    4xx/429 抛 CredError(status, retry_after), 调用方不得盲重试。"""
+    u = urllib.parse.urlsplit(url)
+    data = json.dumps(body, separators=(",", ":")).encode() if body is not None else None
+    conn = http.client.HTTPSConnection(u.hostname, u.port or 443,
+                                       timeout=20, context=_cf_tls_context())
+    path = u.path + (("?" + u.query) if u.query else "")
+    conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    conn.putheader("Host", u.hostname)
+    conn.putheader("User-Agent", os.environ.get("WARP_CORE_CF_USER_AGENT", CF_UA))
+    conn.putheader("CF-Client-Version",
+                   os.environ.get("WARP_CORE_CF_CLIENT_VERSION", CF_VER))
+    conn.putheader("Connection", "Keep-Alive")
+    conn.putheader("Accept-Encoding", "gzip")
     if token:
-        req.add_header("Authorization", f"Bearer {token}")
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode()
-        req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, data=data, timeout=20) as r:
-        return json.loads(r.read().decode())
+        conn.putheader("Authorization", f"Bearer {token}")
+    if data is not None:
+        conn.putheader("Content-Type", "application/json; charset=UTF-8")
+        conn.putheader("Content-Length", str(len(data)))
+    conn.endheaders(data)
+    r = conn.getresponse()
+    raw = r.read()
+    if (r.getheader("Content-Encoding") or "").lower() == "gzip" and raw:
+        raw = gzip.decompress(raw)
+    retry_after = _parse_retry_after(r.getheader("Retry-After"))
+    conn.close()
+    if r.status >= 400:
+        detail = ""
+        try:
+            ej = json.loads(raw.decode(errors="replace"))
+            errs = ej.get("errors") or []
+            detail = "; ".join(str(e.get("message", ""))[:120]
+                               for e in errs if isinstance(e, dict))[:240]
+        except Exception:
+            detail = ""
+        detail = re.sub(r"/reg/[^/\s]+", "/reg/***", detail)
+        raise CredError(f"CF API {method} "
+                        f"{re.sub(r'/reg/[^/\s]+', '/reg/***', u.path)}"
+                        f" -> HTTP {r.status}" + (f": {detail}" if detail else ""),
+                        status=r.status, retry_after=retry_after)
+    text = raw.decode(errors="replace")
+    return json.loads(text) if text.strip() else {}
 
 def parse_account(resp, priv):
     cfg = resp["config"]
+    tt = resp.get("tunnel_type") or cfg.get("tunnel_type")
+    if tt and tt != "wireguard":
+        raise CredError(f"注册响应 tunnel_type={tt} 不是 wireguard, 未落盘")
     addrs = cfg["interface"]["addresses"]
+    peer = cfg["peers"][0]
+    ep = peer.get("endpoint") or {}
+    host = ep.get("host") if isinstance(ep, dict) else ""
+    if host:
+        # 优先响应下发 host(域名), 不改 IP 字面量; 无端口补下发端口/2408
+        if ":" in host and not host.startswith("["):
+            endpoint = host
+        else:
+            ports = ep.get("ports") or [2408]
+            endpoint = f"{host}:{ports[0]}"
+    else:
+        endpoint = CF_ENDPOINT
     return {
         "private_key": priv,
         "address_v4": (addrs.get("v4") or "").split("/")[0],
         "address_v6": (addrs.get("v6") or "").split("/")[0],
         "reserved": list(base64.b64decode(cfg["client_id"])),
-        "peer_public_key": cfg["peers"][0].get("public_key", CF_PEER),
-        "endpoint": CF_ENDPOINT,
+        "peer_public_key": peer.get("public_key", CF_PEER),
+        "endpoint": endpoint,
         "account_id": resp.get("id", ""),
         "token": resp.get("token", ""),
         "license": (resp.get("account") or {}).get("license", ""),
@@ -160,39 +273,203 @@ def parse_account(resp, priv):
     }
 
 def public_view(c):
-    return {k: c.get(k) for k in ("address_v4", "address_v6", "reserved",
+    # reserved 属凭据材料, status/register/license 的公开视图一律脱敏不回显
+    return {k: c.get(k) for k in ("address_v4", "address_v6",
             "peer_public_key", "endpoint", "account_type")}
 
-def cmd_register(args):
-    if load_creds() and not args.force:
-        return err(args, "已有凭据, 重新注册加 --force", 3)
+def register_new_account():
+    """注册全新 WARP 账号。4xx/429 不重试(指纹/限速问题重试只会锤 API);
+    仅网络错误/5xx 重试一次。install_id/fcm_token 保持空不伪造。"""
     priv, pub = gen_keypair()
+    tos = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    body = {"key": pub, "install_id": "", "fcm_token": "", "tos": tos,
+            "model": "PC", "locale": "en_US", "serial_number": "",
+            "os_version": "16.0.0", "key_type": "curve25519",
+            "tunnel_type": "wireguard"}
     resp = None; last_err = None
-    for attempt in range(2):  # 网络抖动自动重试一次, 响应校验失败不重试
+    for attempt in range(2):
         try:
-            resp = cf_request("POST", CF_API, {
-                "key": pub, "install_id": "", "fcm_token": "",
-                "tos": "2022-07-11T23:11:33.966Z", "model": "PC",
-                "locale": "en_US"})
+            resp = cf_request("POST", cf_api(), body)
             break
+        except CredError as e:
+            last_err = e
+            if e.status and 400 <= e.status < 500:
+                raise  # 含 429: 立停, 退避由调用方状态机处理
+            if attempt == 0:
+                time.sleep(1)
         except Exception as e:
             last_err = e
             if attempt == 0:
                 time.sleep(1)
     if resp is None:
-        return err(args, f"注册失败(已重试1次, 未落盘): {last_err}; "
-                         "检查网络后重跑 register", 1)
+        raise CredError(f"注册失败(已重试1次, 未落盘): {last_err}; 检查网络后重试")
+    if "config" not in resp:
+        raise CredError("注册响应无 config, 未落盘")
     try:
-        if "config" not in resp:
-            return err(args, "注册响应无 config, 未落盘", 1)
         c = parse_account(resp, priv)
         validate_creds(c)
-    except CredError as e:
-        return err(args, f"注册响应校验失败, 未落盘: {e}", 1)
+    except CredError:
+        raise
     except Exception as e:
-        return err(args, f"注册失败, 未落盘: {e}", 1)
+        raise CredError(f"注册响应解析失败, 未落盘: {e}")
+    return c
+
+def bind_license(cand, license_key):
+    """绑 license 并回读确认: PUT 响应无 account_type, 须 GET account。
+    返回 account_type(回读值, 读不到为 '' 且 cand['license_readback']=
+    'unconfirmed', 调用方不得报已绑定, 须以探活 warp=plus 复核)。
+    GET/PUT 遇 429 一律上抛, 调用方统一退避立停, 不得静默降级继续注册。"""
+    cf_request("PUT", f"{cf_api()}/{cand['account_id']}/account",
+               {"license": license_key}, token=cand["token"])
+    cand["license"] = license_key
+    cand["license_readback"] = "unconfirmed"
+    try:
+        resp = cf_request("GET", f"{cf_api()}/{cand['account_id']}/account",
+                          token=cand["token"])
+    except CredError as e:
+        if e.status == 429:
+            raise
+        return ""
+    except Exception:
+        return ""
+    acct = resp.get("account") or resp
+    at = acct.get("account_type") or ""
+    if at:
+        cand["account_type"] = at
+        cand["license_readback"] = "confirmed"
+    return at
+
+def _is_plus(creds):
+    return bool(creds and creds.get("license")) and \
+        creds.get("account_type") not in ("free", "", None)
+
+def _classify_cf_error(e):
+    """CF API 错误分类: 429 / Plus 设备数上限 / 其他。"""
+    if getattr(e, "status", None) == 429:
+        return "RATE_LIMITED_429"
+    msg = str(e).lower()
+    if ("device" in msg and any(w in msg for w in
+            ("limit", "maximum", "too many", "exceed"))) or \
+            "too many devices" in msg:
+        return "PLUS_DEVICE_LIMIT"
+    return None
+
+def _backup_creds(old):
+    bdir = home() / "state" / "backups"; bdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(bdir, 0o700)
+    backup = bdir / (f"credentials-{time.strftime('%Y%m%d%H%M%S')}"
+                     f"-{os.getpid()}-{random.getrandbits(32):08x}.json")
+    _write_600(backup, json.dumps(old, indent=2))
+    _prune_backups(keep=1)
+    return backup
+
+def _gate_429_budget(st, daily_budget):
+    """429/日预算硬门(force 永不绕)。返回 (blocked_data, msg, rc) 或 None。
+    预算在此只查不扣, 扣减在真正发起注册前由 _budget_consume 做。"""
+    now = int(time.time())
+    rl = st.get("rate_limit") or {}
+    if now < rl.get("until", 0):
+        return ({"result": "rate_limited",
+                 "error_code": "REGISTRATION_REJECTED_SUSPECT_FINGERPRINT"
+                 if rl.get("suspect_fingerprint") else "RATE_LIMITED_429",
+                 "cooldown_remaining": rl["until"] - now},
+                f"429 退避中, 还需等 {rl['until']-now}s(--force 不绕 429)", 2)
+    _, _, left = _budget(st, daily_budget)
+    if left <= 0:
+        return ({"result": "failed_rolled_back",
+                 "error_code": "REGISTRATION_BUDGET_EXHAUSTED",
+                 "budget_remaining": 0},
+                "日注册预算已用完(--force 不绕预算)", 2)
+    return None
+
+def cmd_register(args):
+    """register 与 rotate 共用 429/预算/冷却门 + 同一把 flock + 备份 +
+    manifest(generation+1) + 旧账号延迟注销。--force 只表示同意覆盖
+    现有凭据, 不绕任何门; 冷却单独 --bypass-cooldown 明说才绕。"""
+    daily = getattr(args, "daily_budget", 24)
+    grace = getattr(args, "old_delete_grace", 86400)
+    try:
+        _validate_range("daily_budget", daily, 1, 100)
+        _validate_range("old_delete_grace", grace, 0, 30 * 86400)
+    except CredError as e:
+        return err(args, str(e), 2)
+    try:
+        with _state_lock():
+            return _cmd_register_locked(args, daily, grace)
+    except LockBusy:
+        return emit(args, False, {"error_code": "ROTATE_IN_PROGRESS",
+                    "error": "已有 rotate/register/pool 操作进行中"},
+                    "已有操作进行中(锁被持有), 不并发执行", 2)
+
+def _cmd_register_locked(args, daily, grace):
+    _process_pending_delete()
+    old = None; corrupt_backup = None
+    try:
+        old = load_creds()
+    except CredError:
+        if not args.force:
+            raise
+        # 凭据损坏时 --force 是恢复口: 先把坏文件原样备份再重注册
+        bdir = home() / "state" / "backups"
+        bdir.mkdir(parents=True, exist_ok=True); os.chmod(bdir, 0o700)
+        corrupt_backup = bdir / (f"corrupt-credentials-"
+                                 f"{time.strftime('%Y%m%d%H%M%S')}.json")
+        _write_600(corrupt_backup, cred_path().read_text(errors="replace"))
+    if old and not args.force:
+        return err(args, "已有凭据, 重新注册加 --force", 3)
+    st = _load_rotate_state()
+    blocked = _gate_429_budget(st, daily)
+    if blocked:
+        data, msg, rc = blocked
+        return emit(args, False, data, msg, rc)
+    now = int(time.time())
+    if old and not getattr(args, "bypass_cooldown", False) \
+            and now < st.get("cooldown_until", 0):
+        return emit(args, False, {"result": "cooldown",
+                    "error_code": "COOLDOWN_ACTIVE",
+                    "cooldown_remaining": st["cooldown_until"] - now},
+                    f"冷却中还需 {st['cooldown_until']-now}s; 确需立即重注册"
+                    "加 --bypass-cooldown(只绕冷却, 不绕429/预算/锁)", 2)
+    if not _budget_consume(st, daily):
+        _save_rotate_state(st)
+        return emit(args, False, {"error_code":
+                    "REGISTRATION_BUDGET_EXHAUSTED", "budget_remaining": 0},
+                    "日注册预算已用完(--force 不绕预算)", 2)
+    _save_rotate_state(st)
+    backup = _backup_creds(old) if old else None
+    try:
+        c = register_new_account()
+    except CredError as e:
+        if e.status == 429:
+            wait = _note_429(_load_rotate_state(), e)
+            return emit(args, False, {"result": "rate_limited",
+                        "error_code": "RATE_LIMITED_429",
+                        "cooldown_remaining": wait},
+                        f"注册被 429 限流, 立停退避 {wait}s", 1)
+        return err(args, str(e), 1)
     save_creds(c)
-    return emit(args, True, public_view(c), "WARP 注册成功, 凭据已保存(600)")
+    man = _write_manifest("global", c, "", "", "",
+                          "plus" if _is_plus(c) else "on", 0)
+    delete_note = ""
+    if old:
+        note = _schedule_old_delete(old, grace,
+                                     getattr(args, "keep_old", False))
+        delete_note = f"旧账号{note}"
+    _prune_backups(keep=1)
+    st = _load_rotate_state()
+    st["last_rotate_at"] = int(time.time())
+    st["cooldown_until"] = st["last_rotate_at"] + COOLDOWN_FRESH
+    st["cooldown_kind"] = "register"
+    _save_rotate_state(st)
+    _, _, left = _budget(st, daily)
+    data = public_view(c)
+    data.update({"manifest": man, "budget_remaining": left,
+                 "backup": str(backup) if backup else None,
+                 "old_account": delete_note or None,
+                 "corrupt_backup": str(corrupt_backup) if corrupt_backup else None})
+    return emit(args, True, data,
+                "WARP 注册成功, 凭据已保存(600)"
+                + (f"; {delete_note}" if delete_note else ""))
 
 def cmd_import(args):
     # 从 wgcf/catmi account.json + 私钥文件导入; 私钥只读文件不走 argv
@@ -203,10 +480,31 @@ def cmd_import(args):
         validate_creds(c)
     except Exception as e:
         return err(args, f"导入失败, 未落盘: {e}", 2)
-    save_creds(c)
-    return emit(args, True, public_view(c), "导入成功")
+    try:
+        with _state_lock():
+            old = load_creds()
+            backup = _backup_creds(old) if old else None
+            save_creds(c)
+            man = _write_manifest("global", c, "", "", "",
+                                  "plus" if _is_plus(c) else "on", 0)
+    except LockBusy:
+        return emit(args, False, {"error_code": "ROTATE_IN_PROGRESS"},
+                    "已有操作进行中(锁被持有), 不并发执行", 2)
+    data = public_view(c)
+    data.update({"manifest": man,
+                 "backup": str(backup) if backup else None})
+    return emit(args, True, data, "导入成功")
 
 def cmd_license(args):
+    try:
+        with _state_lock():
+            return _cmd_license_locked(args)
+    except LockBusy:
+        return emit(args, False, {"error_code": "ROTATE_IN_PROGRESS"},
+                    "已有操作进行中(锁被持有), 不并发执行", 2)
+
+def _cmd_license_locked(args):
+    _process_pending_delete()
     c = load_creds()
     if not c:
         return err(args, "无凭据, 先 register", 3)
@@ -220,16 +518,38 @@ def cmd_license(args):
     if not key:
         return err(args, "license 只从 --license-file 或 WARP_LICENSE 环境变量读", 2)
     try:
-        resp = cf_request("PUT", f"{CF_API}/{c['account_id']}/account",
-                          {"license": key}, token=c["token"])
+        at = bind_license(c, key)  # PUT 后 GET 回读 account_type
+    except CredError as e:
+        if e.status == 429:
+            wait = _note_429(_load_rotate_state(), e)
+            return emit(args, False, {"result": "rate_limited",
+                        "error_code": "RATE_LIMITED_429",
+                        "cooldown_remaining": wait},
+                        f"license 绑定被 429 限流, 立停退避 {wait}s", 1)
+        code = _classify_cf_error(e)
+        return emit(args, False, {"error": _sanitize(e, [key]),
+                    "error_code": code}, f"license 绑定失败: {e}", 1)
     except Exception as e:
-        return err(args, f"license 绑定失败: {e}", 1)
-    c["license"] = key
-    c["account_type"] = (resp.get("account") or {}).get("account_type", c["account_type"])
+        return err(args, f"license 绑定失败: {_sanitize(e, [key])}", 1)
     save_creds(c)
-    return emit(args, True, public_view(c), "license 已绑定")
+    data = public_view(c)
+    if not at:
+        # PUT 成功但 GET 回读不到: 报未确认, 绝不报已绑定
+        data.update({"license_bound": False,
+                     "license_readback": "unconfirmed"})
+        return emit(args, False, data,
+                    "license 已提交但回读未确认(account_type 读不到), "
+                    "以探活 warp=plus 为准复核, 未报已绑定", 1)
+    data.update({"license_bound": True, "license_readback": "confirmed"})
+    return emit(args, True, data, f"license 已绑定并回读确认 account_type={at}")
 
 def cmd_status(args):
+    pending_note = ""
+    try:
+        with _state_lock():
+            pending_note = _process_pending_delete()
+    except LockBusy:
+        pending_note = "锁被持有, 本次未处理延迟注销队列"
     c = load_creds()
     data = {"registered": bool(c), "version": VERSION, "home": str(home())}
     if c:
@@ -238,6 +558,18 @@ def cmd_status(args):
             validate_creds(c); data["credentials_valid"] = True
         except CredError as e:
             data["credentials_valid"] = False; data["credentials_error"] = str(e)
+    st = _load_rotate_state()
+    _, _, budget_left = _budget(st, 24)
+    data["observed_pool"] = sorted((st.get("observed_pool") or {}).keys())
+    data["budget_remaining"] = budget_left
+    data["cooldown_remaining"] = max(0, st.get("cooldown_until", 0) - int(time.time()))
+    rl = st.get("rate_limit") or {}
+    data["rate_limit_remaining"] = max(0, rl.get("until", 0) - int(time.time()))
+    data["generation"] = st.get("generation", 0)
+    data["pending_delete"] = _pending_delete_public()
+    if pending_note:
+        data["pending_delete_note"] = pending_note
+    data["pool"] = _pool_public(_load_pool(), c)
     return emit(args, True, data, "已注册" if c else "未注册")
 
 def _addrs(c, ip_preference):
@@ -686,21 +1018,11 @@ def cmd_gen(args):
                 frag if isinstance(frag, str)
                 else json.dumps(frag, indent=2, ensure_ascii=False))
 
-def cmd_health(args):
-    c = load_creds()
-    if not c:
-        return err(args, "无凭据", 3)
-    try:
-        validate_creds(c, "sing-box")
-    except CredError as e:
-        return err(args, str(e), 2)
-    sb = os.environ.get("WARP_CORE_SINGBOX_BIN", "sing-box")
-    if not (shutil.which(sb) or Path(sb).is_file()):
-        return err(args, f"找不到 sing-box 二进制({sb}), health 需要它起隔离实例; "
-                         "装 sing-box 或设 WARP_CORE_SINGBOX_BIN", 2)
-    port = args.socks_port
-    if not (1 <= port <= 65535):
-        return err(args, f"--socks-port 不合法: {port}", 2)
+def socks_config(c, port):
+    """浏览器/本地程序专用 WARP SOCKS 出口配置(sing-box):
+    回环 socks 入站 -> warp endpoint(严格 IPv4), DNS 经 warp DoH ipv4_only
+    不泄漏本机解析, IPv6 目标 reject 不暴露服务器 IPv6, final=warp
+    fail-closed(出口坏了不通, 绝不回落原 IP 冒充 WARP)。"""
     frag, _, _ = outbound_fragment("sing-box", c)
     cfg = {"log": {"level": "warn"},
            "dns": {"servers": [{"type": "https", "tag": "warp-dns",
@@ -708,59 +1030,137 @@ def cmd_health(args):
                                {"type": "local", "tag": "local"}],
                    "rules": [{"domain": ["engage.cloudflareclient.com"],
                               "server": "local"}],
-                   "final": "warp-dns"},
+                   "final": "warp-dns", "strategy": "ipv4_only"},
            "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1",
                          "listen_port": port}],
            "outbounds": [{"type": "direct", "tag": "direct"}],
-           "route": {"rules": [{"inbound": ["in"], "outbound": "warp"}],
-                     "final": "direct",
+           "route": {"rules": [{"action": "sniff"},
+                               {"ip_version": 6, "action": "reject"},
+                               {"inbound": ["in"], "outbound": "warp"}],
+                     "final": "warp",
                      "default_domain_resolver": "local"}}
     cfg.update(frag)
+    return cfg
+
+def _singbox_bin():
+    sb = os.environ.get("WARP_CORE_SINGBOX_BIN")
+    if sb:  # 显式指定就只认它, 不回落探测(测试/排障口径明确)
+        return sb if (shutil.which(sb) or Path(sb).is_file()) else None
+    if shutil.which("sing-box"):
+        return "sing-box"
+    for cand in ("/root/catmi/sing-box/sing-box", "/usr/local/bin/sing-box"):
+        if Path(cand).is_file():
+            return cand
+    return None
+
+def _curl_via_socks(port_or_hp, url, timeout=10):
+    hp = port_or_hp if isinstance(port_or_hp, str) else f"127.0.0.1:{port_or_hp}"
+    t0 = time.time()
+    out = subprocess.run(["curl", "-s", "-m", str(timeout), "-w", "\n%{http_code}",
+                          "--socks5-hostname", hp, url],
+                         capture_output=True, text=True, timeout=timeout + 5)
+    body, _, code = out.stdout.rpartition("\n")
+    return body, int(code) if code.strip().isdigit() else 0, int((time.time()-t0)*1000)
+
+def probe_creds_exit_ex(c, port, wait_s=25, probe_url=None, expect_plus=False):
+    """隔离 sing-box 真查出口, 返回 dict(ok,ip,loc,colo,warp,error,probe_ms,
+    target_ok,target_status)。ok=warp on/plus 且 IPv4; expect_plus 时须 plus。
+    同账号已有实例在跑时不要用(抢会话), 改经现成 socks 探活。"""
+    r = {"ok": False, "ip": "", "loc": "", "colo": "", "warp": "",
+         "error": "", "probe_ms": None, "target_ok": None, "target_status": None}
+    try:
+        validate_creds(c, "sing-box")
+    except CredError as e:
+        r["error"] = str(e); return r
+    sb = _singbox_bin()
+    if not sb:
+        r["error"] = "找不到 sing-box 二进制, 设 WARP_CORE_SINGBOX_BIN"; return r
+    if not (1 <= port <= 65535):
+        r["error"] = f"socks 端口不合法: {port}"; return r
     d = home() / "runtime"; d.mkdir(parents=True, exist_ok=True)
     os.chmod(d, 0o700)
-    cfgp = d / "health-sb.json"
-    _write_600(cfgp, json.dumps(cfg))
-    logp = d / "health-sb.log"
+    cfgp = d / f"probe-{port}.json"; logp = d / f"probe-{port}.log"
+    _write_600(cfgp, json.dumps(socks_config(c, port)))
     _write_600(logp, "")
     try:
         proc = subprocess.Popen([sb, "run", "-c", str(cfgp)],
                                 stdout=open(logp, "w"), stderr=subprocess.STDOUT)
     except OSError as e:
-        return err(args, f"sing-box 起不来: {e}", 1)
+        r["error"] = f"sing-box 起不来: {e}"
+        for f in (cfgp, logp):
+            try: f.unlink()
+            except OSError: pass
+        return r
     try:
         deadline = time.time() + 8
         while time.time() < deadline:
             if proc.poll() is not None:
                 tail = re.sub(r"\x1b\[[0-9;]*m", "",
                               logp.read_text(errors="ignore")).strip().splitlines()
-                return err(args, f"隔离 sing-box 已退出(rc={proc.returncode}): "
-                                 + " | ".join(tail[-3:]), 1)
+                r["error"] = (f"隔离 sing-box 已退出(rc={proc.returncode}): "
+                              + " | ".join(tail[-3:])); return r
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=1):
                     break
             except OSError:
                 time.sleep(0.3)
         else:
-            return err(args, f"隔离 sing-box 8s 内未监听 127.0.0.1:{port}", 1)
-        out = subprocess.run(["curl", "-s", "-m", "15", "--socks5-hostname",
-                              f"127.0.0.1:{port}",
-                              "https://www.cloudflare.com/cdn-cgi/trace"],
-                             capture_output=True, text=True, timeout=20)
-        trace = dict(l.split("=", 1) for l in out.stdout.splitlines() if "=" in l)
-        if not trace:
-            return err(args, f"经 WARP 取 trace 失败(curl rc={out.returncode}): "
-                             f"{out.stderr.strip()[:200]}", 1)
-        ok = trace.get("warp") == "on" and ":" not in trace.get("ip", ":")
-        ip = trace.get("ip", "")
-        data = {"warp_on": ok, "exit_ip": ip,
-                "exit_family": "ipv6" if ":" in ip else "ipv4",
-                "loc": trace.get("loc", "")}
-        return emit(args, ok, data,
-                    f"warp={'on' if ok else 'off'} exit={ip}", 0 if ok else 1)
+            r["error"] = f"隔离 sing-box 8s 内未监听 127.0.0.1:{port}"; return r
+        last = ""
+        end_t = time.time() + wait_s
+        while time.time() < end_t:
+            try:
+                body, code, ms = _curl_via_socks(
+                    port, "https://www.cloudflare.com/cdn-cgi/trace", 10)
+            except Exception as e:
+                last = str(e); time.sleep(2); continue
+            trace = dict(l.split("=", 1) for l in body.splitlines() if "=" in l)
+            ip = trace.get("ip", "")
+            warp = trace.get("warp", "")
+            if warp in ("on", "plus") and ip and ":" not in ip:
+                r.update(ip=ip, loc=trace.get("loc", ""), colo=trace.get("colo", ""),
+                         warp=warp, probe_ms=ms)
+                if expect_plus and warp != "plus":
+                    r["error"] = "warp=on 非 plus(license 绑定未生效)"
+                    return r
+                if probe_url:
+                    try:
+                        _, tcode, _ = _curl_via_socks(port, probe_url, 10)
+                        r["target_status"] = tcode
+                        r["target_ok"] = 200 <= tcode < 400
+                    except Exception as e:
+                        r["target_ok"] = False; r["error"] = f"目标站探活失败: {e}"
+                r["ok"] = True
+                return r
+            last = f"warp={warp} ip={ip}"
+            time.sleep(2)
+        r["error"] = f"经 WARP 取 trace 未过({last})"; return r
     finally:
         proc.terminate()
         try: proc.wait(timeout=5)
         except Exception: proc.kill()
+        # runtime 配置含私钥, 探活后必删, 不在磁盘累积凭据副本
+        for f in (cfgp, logp):
+            try: f.unlink()
+            except OSError: pass
+
+def probe_creds_exit(c, port, wait_s=25):
+    """兼容旧签名: (ok, exit_ip, loc, err)。"""
+    r = probe_creds_exit_ex(c, port, wait_s)
+    return r["ok"], r["ip"], r["loc"], r["error"]
+
+def cmd_health(args):
+    c = load_creds()
+    if not c:
+        return err(args, "无凭据", 3)
+    pr = probe_creds_exit_ex(c, args.socks_port)
+    ok, ip, loc, why = pr["ok"], pr["ip"], pr["loc"], pr["error"]
+    if not ok and not ip:
+        return err(args, why, 2 if why.startswith("找不到") else 1)
+    data = {"warp_on": ok, "exit_ip": ip, "colo": pr["colo"], "warp": pr["warp"],
+            "exit_family": "ipv6" if ":" in ip else "ipv4", "loc": loc}
+    return emit(args, ok, data, f"warp={'on' if ok else 'off'} exit={ip}",
+                0 if ok else 1)
 
 def parse_ssh_ports(ss_output):
     ports = set()
@@ -821,18 +1221,24 @@ def cmd_doctor(args):
                     for x in checks),
                 0 if ok else 1)
 
-def _probe_warp(probe_socks, probe_url, timeout=10):
-    """经 probe socks(直连 warp endpoint)真查出口: warp=on 且 IPv4 才健康。"""
+def _probe_warp_ex(probe_socks, probe_url, timeout=10):
+    """经现成 socks 真查出口 dict 版: warp on/plus 且 IPv4 才 ok, 记 colo。"""
+    r = {"ok": False, "ip": "", "loc": "", "colo": "", "warp": "", "error": ""}
     try:
-        out = subprocess.run(["curl", "-s", "-m", str(timeout),
-                              "--socks5-hostname", probe_socks, probe_url],
-                             capture_output=True, text=True, timeout=timeout + 5)
+        body, code, ms = _curl_via_socks(probe_socks, probe_url, timeout)
     except Exception as e:
-        return False, "", f"probe 执行失败: {e}"
-    trace = dict(l.split("=", 1) for l in out.stdout.splitlines() if "=" in l)
-    ip = trace.get("ip", "")
-    ok = trace.get("warp") == "on" and bool(ip) and ":" not in ip
-    return ok, ip, ("" if ok else f"warp={trace.get('warp')} ip={ip} rc={out.returncode}")
+        r["error"] = f"probe 执行失败: {e}"; return r
+    trace = dict(l.split("=", 1) for l in body.splitlines() if "=" in l)
+    ip = trace.get("ip", ""); warp = trace.get("warp", "")
+    r.update(ip=ip, loc=trace.get("loc", ""), colo=trace.get("colo", ""), warp=warp)
+    r["ok"] = warp in ("on", "plus") and bool(ip) and ":" not in ip
+    if not r["ok"]:
+        r["error"] = f"warp={warp} ip={ip}"
+    return r
+
+def _probe_warp(probe_socks, probe_url, timeout=10):
+    r = _probe_warp_ex(probe_socks, probe_url, timeout)
+    return r["ok"], r["ip"], r["error"]
 
 def _api(api, method, path, body=None):
     req = urllib.request.Request(api.rstrip("/") + path, method=method)
@@ -923,6 +1329,1787 @@ def cmd_watchdog(args):
                 f"exit={state['exit_ip']}")
 
 
+# ---------- rotate 0.5.1: tier-0 重启 / standby 池 / 重注册 三档 ----------
+# 换 IP = 在接入点决定的小池子里重抽(深研 2026-12-31): 不保证新 IP/地区/
+# 信誉, 存量 TCP 必断。顺序: tier-0 会话重启(零配额) -> standby 现货 ->
+# 旁路重注册候选探活 -> 合格才切换; Plus 注册后立即绑 license 再探活验
+# warp=plus(连接后绑不生效坑), 最终出口为准。失败旧凭据不动(fail-open
+# 语义在内核层; 本模块不改路由)。429/预算/锁 force 永不绕。
+RESULTS = ["changed", "unchanged", "pool_exhausted_known_ips",
+           "loc_unreachable", "rate_limited", "cooldown", "partial",
+           "failed_rolled_back"]
+WARNINGS = ["POOL_SMALL", "LOC_FIXED_AT_THIS_INGRESS",
+            "REPUTATION_NOT_GUARANTEED", "REPUTATION_UNVERIFIED",
+            "NO_FEEDER_TIER0_SKIPPED", "PLUS_STANDBY_SLOT_LIMITED",
+            "EXISTING_CONNECTIONS_MAY_RESET", "POOL_REFILL_MANUAL_NO_DAEMON",
+            "FINAL_PROBE_FAILED", "FINAL_IP_UNCHANGED",
+            "PLUS_DOWNGRADED_FINAL", "ACK_NOT_WAITED",
+            "POOL_ENTRY_CONSUMED_IP_UNCHANGED", "TIER0_TRANSIENT_PROBE"]
+ERROR_CODES = ["COOLDOWN_ACTIVE", "ROTATE_IN_PROGRESS", "RATE_LIMITED_429",
+               "REGISTRATION_REJECTED_SUSPECT_FINGERPRINT",
+               "REGISTRATION_BUDGET_EXHAUSTED", "POOL_EMPTY",
+               "POOL_EXHAUSTED_KNOWN_IPS", "LOC_UNREACHABLE_FROM_THIS_INGRESS",
+               "TARGET_NOT_REACHED", "PLUS_DEVICE_LIMIT",
+               "PLUS_BIND_NOT_EFFECTIVE", "PROBE_FAILED_ALL_CANDIDATES",
+               "FOLLOW_ACK_TIMEOUT", "FOLLOW_ACK_FAILED",
+               "FINAL_PROBE_FAILED", "STATE_CORRUPT",
+               "IDEMPOTENCY_KEY_ARGS_MISMATCH", "INVALID_ARGUMENT"]
+BACKOFF_429 = [60, 180, 600, 1800]  # 封顶 3600 + jitter, 遵 Retry-After
+COOLDOWN_FRESH, COOLDOWN_POOL, COOLDOWN_FAIL = 600, 120, 1800
+
+def _rotate_state_path():
+    return home() / "state" / "rotate-state.json"
+
+def _load_json_state(path, what):
+    """状态文件不存在返回 None; 损坏/格式错报错绝不静默重置
+    (重置会清掉 429 退避/日预算/generation, 等于绕过限流门)。"""
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except Exception as e:
+        raise CredError(f"{what} 损坏({path}): {e}; 未自动重置, "
+                        "先备份排查再手动处理")
+    if not isinstance(data, dict):
+        raise CredError(f"{what} 格式错误({path}): 不是 JSON 对象; 未自动重置")
+    return data
+
+def _load_rotate_state():
+    return _load_json_state(_rotate_state_path(), "rotate-state") or {}
+
+def _save_rotate_state(st):
+    _rotate_state_path().parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(_rotate_state_path().parent, 0o700)
+    # 合并磁盘上更新的限流/预算/generation/幂等记录: 调用方手里的旧
+    # 快照不得覆盖期间写入的 429 退避或已扣预算(防 stale 快照绕门)。
+    disk = _load_json_state(_rotate_state_path(), "rotate-state") or {}
+    if disk:
+        st = dict(st)
+        st["generation"] = max(int(st.get("generation", 0) or 0),
+                               int(disk.get("generation", 0) or 0))
+        d_rl, s_rl = disk.get("rate_limit") or {}, st.get("rate_limit") or {}
+        if d_rl.get("until", 0) > s_rl.get("until", 0):
+            st["rate_limit"] = d_rl
+        idem = dict(disk.get("idempotency") or {})
+        idem.update(st.get("idempotency") or {})
+        if idem:
+            st["idempotency"] = dict(list(idem.items())[-50:])
+        d_reg, s_reg = disk.get("registrations") or {}, st.get("registrations") or {}
+        if d_reg.get("date") and d_reg.get("date") == s_reg.get("date"):
+            day = d_reg["date"]
+            st["registrations"] = {"date": day,
+                                   day: max(d_reg.get(day, 0), s_reg.get(day, 0))}
+        elif d_reg.get("date", "") > s_reg.get("date", ""):
+            st["registrations"] = d_reg
+        obs = dict(disk.get("observed_pool") or {})
+        for ip, e in (st.get("observed_pool") or {}).items():
+            if ip not in obs or e.get("count", 0) >= obs[ip].get("count", 0):
+                obs[ip] = e
+        if obs:
+            st["observed_pool"] = obs
+    _write_600(_rotate_state_path(), json.dumps(st, ensure_ascii=False))
+
+@contextlib.contextmanager
+def _state_lock():
+    """rotate/pool/register/license/import 共用同一把 flock, 全程持有,
+    不偷锁(锁文件残留不等于可抢, 以 flock 为准), 不 unlink 锁文件
+    (unlink 会让后来者建新文件绕过持有者)。忙则 LockBusy 立即报。"""
+    lockp = home() / "state" / "rotate.lock"
+    lockp.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(lockp.parent, 0o700)
+    fd = os.open(lockp, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise LockBusy("rotate.lock 被持有")
+        os.ftruncate(fd, 0)
+        os.write(fd, json.dumps({"pid": os.getpid(),
+                                 "at": int(time.time())}).encode())
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
+
+def _validate_range(name, value, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not (lo <= value <= hi):
+        raise CredError(f"参数 {name}={value!r} 不合法, 须为 {lo}..{hi} 整数"
+                        "(0 不静默改义, 超限直接报错)")
+
+def _identity_id(c):
+    raw = (c or {}).get("account_id") or (c or {}).get("private_key") or ""
+    return hashlib.sha256(raw.encode()).hexdigest()[:16] if raw else ""
+
+def _delete_account_ex(c):
+    """返回 (ok, note, status)。404=已不存在算成功; 429 统一记退避,
+    调用方据 status 立停当次操作, 不得继续注册锤 API。"""
+    if not c.get("account_id") or not c.get("token"):
+        return True, "无 account_id/token, 无需注销", None
+    try:
+        cf_request("DELETE", f"{cf_api()}/{c['account_id']}", token=c["token"])
+        return True, "已注销", None
+    except CredError as e:
+        if e.status == 404:
+            return True, "已注销(云端已不存在)", 404
+        if e.status == 429:
+            _note_429(_load_rotate_state(), e)
+        return False, f"注销失败: {_sanitize(e, [c.get('account_id',''), c.get('token','')])}", e.status
+    except Exception as e:
+        return False, f"注销失败: {_sanitize(e, [c.get('account_id','')])}", None
+
+def _delete_account(c):
+    return _delete_account_ex(c)[1]
+
+def _jitter(base, frac=0.1):
+    return int(base * random.uniform(0, frac))
+
+def _budget(st, daily):
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    reg = st.get("registrations") or {}
+    used = reg.get(today, 0) if reg.get("date") == today else 0
+    return today, used, max(0, daily - used)
+
+def _budget_consume(st, daily):
+    today, used, left = _budget(st, daily)
+    if left <= 0:
+        return False
+    st["registrations"] = {"date": today, today: used + 1}
+    return True
+
+def _observe(st, ip, loc="", colo=""):
+    if not ip:
+        return
+    pool = st.setdefault("observed_pool", {})
+    e = pool.setdefault(ip, {"loc": loc, "colo": colo, "count": 0,
+                             "first_seen": int(time.time())})
+    e["count"] += 1; e["last_seen"] = int(time.time())
+    if loc: e["loc"] = loc
+    if colo: e["colo"] = colo
+
+def _warnings_for(st, probe_url=None):
+    w = ["REPUTATION_NOT_GUARANTEED", "EXISTING_CONNECTIONS_MAY_RESET"]
+    pool = st.get("observed_pool") or {}
+    if 0 < len(pool) <= 3:
+        w.append("POOL_SMALL")
+    locs = {e.get("loc") for e in pool.values() if e.get("loc")}
+    if len(pool) >= 2 and len(locs) == 1:
+        w.append("LOC_FIXED_AT_THIS_INGRESS")
+    if not probe_url:
+        w.append("REPUTATION_UNVERIFIED")
+    return w
+
+def _sanitize(text, secrets=()):
+    t = str(text)
+    for sec in secrets:
+        if sec and len(sec) >= 8:
+            t = t.replace(sec, "***")
+    t = re.sub(r"/reg/[^/\s]+", "/reg/***", t)
+    t = re.sub(r"(https?://)([^/\s?#]+)(?:/[^\s]*)?", r"\1\2/***", t)
+    return t[:300]
+
+def _target_host(probe_url):
+    if not probe_url:
+        return ""
+    try:
+        return urllib.parse.urlsplit(probe_url).hostname or ""
+    except Exception:
+        return ""
+
+def _audit(entry, secrets=()):
+    """审计日志本地 600: 永不记私钥/license/token/reserved/account_id 原文。"""
+    try:
+        d = home() / "state"; d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        p = d / "audit.log.jsonl"
+        clean = {k: (_sanitize(v, secrets) if isinstance(v, str) else v)
+                 for k, v in entry.items()}
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(clean, ensure_ascii=False) + "\n").encode())
+        finally:
+            os.close(fd)
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+
+# --- manifest + generation + ack 契约(四内核跟随) ---
+def _manifest_path():
+    return home() / "state" / "manifest.json"
+
+def _write_manifest(scope, creds, egress_ip, loc, colo, warp_mode, drain_s):
+    _validate_safe_id(scope, "scope")
+    st = _load_rotate_state()
+    # generation 取 state 与现有 manifest 的最大值+1: 任一文件写失败
+    # 都不会复用旧 generation 孤立 ack 方。先写 manifest 再落 state。
+    disk_gen = 0
+    if _manifest_path().is_file():
+        man0 = _load_json_state(_manifest_path(), "manifest") or {}
+        disk_gen = int(man0.get("generation", 0) or 0)
+    gen = max(int(st.get("generation", 0) or 0), disk_gen) + 1
+    man = {"scope": scope, "generation": gen,
+           "identity_id": _identity_id(creds), "egress_ip": egress_ip,
+           "loc": loc, "colo": colo, "warp_mode": warp_mode,
+           "drain_seconds": drain_s, "updated_at": int(time.time()),
+           "existing_connections_may_reset": True, "version": VERSION}
+    _manifest_path().parent.mkdir(parents=True, exist_ok=True)
+    _write_600(_manifest_path(), json.dumps(man, ensure_ascii=False))
+    st["generation"] = gen; _save_rotate_state(st)
+    return man
+
+def _read_acks(generation):
+    d = home() / "state" / "acks"
+    out = []
+    if d.is_dir():
+        for f in sorted(d.glob("*.json")):
+            if not _SAFE_ID_RE.match(f.stem):
+                continue
+            try:
+                a = json.loads(f.read_text())
+            except Exception:
+                continue
+            if a.get("generation") == generation and \
+                    _SAFE_ID_RE.match(str(a.get("kernel", ""))):
+                out.append(a)
+    return out
+
+def _await_acks(man, o):
+    """ack 跟随裁决: --expect-ack 给期望集合, status=ok 才算过;
+    给了 expect-ack 未给 ack-timeout 时默认等 30s; 两者都没给则
+    不等待并明说(ack_waited=false)。旧行为 ack-timeout 单独给=
+    等任意一个 ok ack。返回 dict(partial/error_code/acks/...)。"""
+    expect = list(o.get("expect_ack") or [])
+    timeout = o.get("ack_timeout", 0)
+    waited = False
+    if expect and not timeout:
+        timeout = 30
+    deadline = time.time() + timeout if timeout else 0
+    while True:
+        acks = _read_acks(man["generation"])
+        ok_k = sorted({a["kernel"] for a in acks if a.get("status") == "ok"})
+        bad_k = sorted({a["kernel"] for a in acks
+                        if a.get("status") != "ok"
+                        and a["kernel"] not in ok_k})
+        if expect:
+            missing = [k for k in expect if k not in ok_k and k not in bad_k]
+            failed = [k for k in expect if k in bad_k]
+            done = not missing
+        else:
+            missing, failed = [], bad_k
+            done = bool(ok_k) or not timeout
+        if done or time.time() >= deadline:
+            break
+        waited = True
+        time.sleep(0.5)
+    partial = bool(failed or (expect and missing)
+                   or (not expect and timeout and not ok_k))
+    code = None
+    if failed:
+        code = "FOLLOW_ACK_FAILED"
+    elif partial:
+        code = "FOLLOW_ACK_TIMEOUT"
+    return {"acks": acks, "ack_expected": expect, "ack_ok": ok_k,
+            "ack_failed": failed, "ack_missing": missing,
+            "ack_waited": bool(timeout), "ack_timeout_s": timeout,
+            "ack_note": ("已等待 ack 跟随确认" if timeout else
+                         "未指定 --expect-ack/--ack-timeout, 不等待跟随确认"
+                         "(drain_seconds 仅 manifest 提示, 本命令不额外等待)"),
+            "partial": partial, "error_code": code}
+
+def cmd_manifest(args):
+    if not _manifest_path().is_file():
+        return err(args, "无 manifest(尚未 rotate 切换过)", 3)
+    man = _load_json_state(_manifest_path(), "manifest")
+    man = dict(man); man["acks"] = _read_acks(man.get("generation"))
+    return emit(args, True, man, json.dumps(man, ensure_ascii=False))
+
+def cmd_ack(args):
+    # ack 不取 rotate 锁: rotate 等 ack 时 ack 方必须能写入
+    try:
+        _validate_safe_id(args.kernel, "kernel")
+        _validate_safe_id(args.status, "status")
+        if isinstance(args.generation, bool) or \
+                not isinstance(args.generation, int) or args.generation < 0:
+            raise CredError(f"generation 不合法: {args.generation!r}")
+    except CredError as e:
+        return err(args, str(e), 2)
+    d = home() / "state" / "acks"; d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    a = {"kernel": args.kernel, "generation": args.generation,
+         "status": args.status, "acked_at": int(time.time())}
+    _write_600(d / f"{args.kernel}.json", json.dumps(a, ensure_ascii=False))
+    return emit(args, True, a, f"ack {args.kernel} gen={args.generation}")
+
+# --- 旧账号延迟注销(回滚窗口多条目队列, 备份 1 代) ---
+def _pending_path():
+    return home() / "state" / "backups" / "pending-delete.json"
+
+def _load_pending():
+    """多条目队列; 兼容 0.5.0 单槽格式自动迁移; 损坏报错不静默丢。"""
+    p = _pending_path()
+    if not p.is_file():
+        return []
+    data = _load_json_state(p, "pending-delete")
+    if "entries" in data:
+        entries = data["entries"]
+        if not isinstance(entries, list) or \
+                not all(isinstance(e, dict) for e in entries):
+            raise CredError(f"pending-delete 格式错误({p}): entries 不是对象列表")
+        return entries
+    if "creds" in data:  # 0.5.0 单槽格式
+        return [data]
+    raise CredError(f"pending-delete 格式错误({p}): 无 entries/creds; 未自动丢弃")
+
+def _save_pending(entries):
+    p = _pending_path()
+    if not entries:
+        try: p.unlink()
+        except OSError: pass
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(p.parent, 0o700)
+    _write_600(p, json.dumps({"entries": entries}, ensure_ascii=False))
+
+def _pending_delete_public():
+    return [{"identity_id": e.get("identity_id"),
+             "delete_after": e.get("delete_after"),
+             "attempts": e.get("attempts", 0),
+             "last_error": e.get("last_error")} for e in _load_pending()]
+
+def _schedule_old_delete(old, grace_s, keep_old):
+    if keep_old:
+        return "保留(--keep-old)"
+    if grace_s <= 0:
+        ok, note, _ = _delete_account_ex(old)
+        return note
+    entries = _load_pending()
+    iid = _identity_id(old)
+    entries = [e for e in entries if e.get("identity_id") != iid]
+    entries.append({"creds": old,
+                    "delete_after": int(time.time()) + grace_s,
+                    "identity_id": iid, "attempts": 0, "last_error": None})
+    _save_pending(entries)
+    return f"延迟注销(回滚窗口 {grace_s}s, 队列 {len(entries)} 条, 到期由下次命令触发)"
+
+def _process_pending_delete():
+    """到期条目逐个注销: 成功才移除, 失败保留并记 attempts/last_error
+    暴露状态, 429 立停本轮(退避已记)。损坏队列报错上抛。"""
+    entries = _load_pending()
+    if not entries:
+        return ""
+    now = int(time.time()); kept = []; notes = []
+    for e in entries:
+        if now < e.get("delete_after", 0):
+            kept.append(e); continue
+        ok, note, status = _delete_account_ex(e.get("creds") or {})
+        if ok:
+            notes.append(f"{e.get('identity_id', '?')[:8]} {note}")
+        else:
+            e["attempts"] = int(e.get("attempts", 0)) + 1
+            e["last_error"] = note
+            e["last_attempt_at"] = now
+            kept.append(e)
+            notes.append(f"{e.get('identity_id', '?')[:8]} {note}(保留队列重试)")
+            if status == 429:
+                # 立停: 其余到期条目本轮不碰, 原样保留
+                idx = entries.index(e)
+                kept.extend(entries[idx + 1:])
+                break
+    _save_pending(kept)
+    return "; ".join(notes)
+
+def _prune_backups(keep=1):
+    d = home() / "state" / "backups"
+    if not d.is_dir():
+        return
+    files = sorted(d.glob("credentials-*.json"),
+                   key=lambda f: f.stat().st_mtime, reverse=True)
+    for f in files[keep:]:
+        try: f.unlink()
+        except OSError: pass
+
+# --- standby 身份池 ---
+def _pool_dir():
+    return home() / "state" / "pool"
+
+def _pool_manifest_path():
+    return _pool_dir() / "manifest.json"
+
+def _load_pool():
+    data = _load_json_state(_pool_manifest_path(), "pool manifest")
+    if data is None:
+        return {"entries": [], "next_refill_at": 0}
+    if not isinstance(data.get("entries", []), list):
+        raise CredError("pool manifest 格式错误: entries 不是列表; 未自动重置")
+    data.setdefault("entries", []); data.setdefault("next_refill_at", 0)
+    return data
+
+def _save_pool(pool):
+    d = _pool_dir(); (d / "creds").mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700); os.chmod(d / "creds", 0o700)
+    _write_600(_pool_manifest_path(), json.dumps(pool, ensure_ascii=False))
+
+def _pool_target(creds, args=None):
+    t = getattr(args, "target", None) if args else None
+    if t:
+        return t
+    plus = creds and creds.get("account_type") not in ("free", "", None)
+    return 1 if plus else 3
+
+def health_score(pr, entry=None, prefer_loc="", now=None):
+    """硬门槛 + 软分。黑名单绝不作硬门槛(共享段命中近必然);
+    没配目标站标 reputation_unverified, 不许称干净 IP。"""
+    now = now or int(time.time())
+    hard = bool(pr.get("ok") and pr.get("ip") and ":" not in pr["ip"]
+                and pr.get("warp") in ("on", "plus")
+                and pr.get("loc") and pr.get("colo"))
+    if pr.get("target_ok") is False:
+        hard = False
+    score = 0
+    if pr.get("target_ok"):
+        score += 40
+    elif pr.get("target_ok") is None:
+        score += 20  # 未验信誉, 只给半分并标注
+    ms = pr.get("probe_ms")
+    score += 20 if ms is not None and ms < 800 else 12 if ms is not None and ms < 2000 else 5
+    created = (entry or {}).get("created_at", now)
+    score += 15 if now - created > 3600 else 8
+    score += 7  # 黑名单软信号未知(共享段), 不作硬门槛
+    if prefer_loc and pr.get("loc") == prefer_loc:
+        score += 10
+    stale = now - (entry or {}).get("last_probe_at", now) > 86400
+    return {"hard_ok": hard, "score": score if hard else 0, "stale": stale,
+            "reputation_unverified": pr.get("target_ok") is None}
+
+def _pool_public(pool, creds=None, args=None):
+    now = int(time.time())
+    entries = []
+    for e in pool.get("entries", []):
+        x = {k: e.get(k) for k in ("identity_id", "created_at", "exit_ip",
+             "loc", "colo", "warp_mode", "score", "hard_ok",
+             "last_probe_at", "status", "reputation_unverified")}
+        x["stale"] = now - e.get("last_probe_at", now) > 86400
+        entries.append(x)
+    return {"target": _pool_target(creds, args), "size": len(entries),
+            "entries": entries, "next_refill_at": pool.get("next_refill_at", 0),
+            "refill_mode": "manual_or_cron_no_daemon",
+            "note": "无常驻守护: 补池靠 pool refill 手动/cron 触发, "
+                    "状态文件记录下次可补时间(10-20min 抖动, 每次 1 个)"}
+
+def cmd_pool(args):
+    if args.pool_cmd == "status":
+        creds = load_creds()
+        data = _pool_public(_load_pool(), creds, args)
+        return emit(args, True, data,
+                    f"standby 池 {data['size']}/{data['target']} "
+                    f"(无常驻守护, refill 手动/cron)")
+    try:
+        _validate_range("target", getattr(args, "target", 0) or 0, 0, 10)
+        _validate_range("daily_budget", getattr(args, "daily_budget", 24), 1, 100)
+        _validate_range("probe_port", getattr(args, "probe_port", 40098), 1, 65535)
+    except CredError as e:
+        return err(args, str(e), 2)
+    try:
+        with _state_lock():
+            return _cmd_pool_locked(args)
+    except LockBusy:
+        return emit(args, False, {"error_code": "ROTATE_IN_PROGRESS"},
+                    "已有操作进行中(锁被持有), 不并发执行", 2)
+
+def _cmd_pool_locked(args):
+    _process_pending_delete()
+    creds = load_creds()
+    pool = _load_pool()
+    if args.pool_cmd == "prune":
+        now = int(time.time()); kept, removed = [], []
+        target = _pool_target(creds, args)
+        entries = sorted(pool.get("entries", []),
+                         key=lambda e: e.get("score", 0), reverse=True)
+        rate_limited = False
+        for e in entries:
+            expired = now - e.get("created_at", now) > 30 * 86400
+            if not (expired or not e.get("hard_ok") or len(kept) >= target):
+                kept.append(e); continue
+            if rate_limited:
+                kept.append(e); continue
+            cf = _pool_dir() / "creds" / f"{e['identity_id']}.json"
+            detail = {"identity_id": e["identity_id"]}
+            try:
+                c = json.loads(cf.read_text())
+                if getattr(args, "keep_remote", False):
+                    detail["remote"] = "保留云端(--keep-remote)"
+                else:
+                    ok, note, status = _delete_account_ex(c)
+                    detail["remote"] = note
+                    if status == 429:
+                        rate_limited = True
+                        kept.append(e)  # 429 立停, 条目保留下轮再删
+                        continue
+                    if not ok:
+                        detail["remote_delete_unconfirmed"] = True
+            except Exception as ex:
+                detail["remote"] = f"池凭据读不了, 云端注销未确认: {_sanitize(ex)}"
+                detail["remote_delete_unconfirmed"] = True
+            try: cf.unlink()
+            except OSError: pass
+            removed.append(detail)
+        pool["entries"] = kept; _save_pool(pool)
+        data = {"removed": [r["identity_id"] for r in removed],
+                "removed_details": removed,
+                **_pool_public(pool, creds, args)}
+        if rate_limited:
+            data.update({"result": "rate_limited",
+                         "error_code": "RATE_LIMITED_429"})
+            return emit(args, False, data,
+                        f"prune 遇 429 立停, 已移除 {len(removed)} 个, 其余保留", 1)
+        return emit(args, True, data, f"prune 移除 {len(removed)} 个")
+    # refill: 每次 1 个, 慢速间隔, 预算/429 硬门(与 rotate 共用锁)
+    now = int(time.time())
+    target = _pool_target(creds, args)
+    if len(pool.get("entries", [])) >= target:
+        data = {"refilled": False, "reason": "pool_full",
+                **_pool_public(pool, creds, args)}
+        return emit(args, True, data, "池已满, 不补")
+    if now < pool.get("next_refill_at", 0) and not getattr(args, "force", False):
+        data = {"refilled": False, "reason": "refill_interval",
+                "wait_seconds": pool["next_refill_at"] - now,
+                **_pool_public(pool, creds, args)}
+        return emit(args, True, data,
+                    f"补池间隔未到, 还需等 {data['wait_seconds']}s(--force 可绕间隔, 不绕429/预算)")
+    st = _load_rotate_state()
+    daily = getattr(args, "daily_budget", 24)
+    blocked = _gate_429_budget(st, daily)
+    if blocked:
+        data, msg, rc = blocked
+        data["refilled"] = False
+        return emit(args, False, data, msg + ", 不补池", rc)
+    if not _budget_consume(st, daily):
+        _save_rotate_state(st)
+        return emit(args, False, {"refilled": False,
+                    "error_code": "REGISTRATION_BUDGET_EXHAUSTED",
+                    "budget_remaining": 0}, "日注册预算已用完, 不补池", 2)
+    _save_rotate_state(st)
+    try:
+        cand = register_new_account()
+    except CredError as e:
+        wait = _note_429(_load_rotate_state(), e) if e.status == 429 else None
+        return emit(args, False, {"refilled": False,
+                    "error": _sanitize(e),
+                    "error_code": "RATE_LIMITED_429" if e.status == 429
+                    else "PROBE_FAILED_ALL_CANDIDATES",
+                    "cooldown_remaining": wait},
+                    f"补池注册失败: {_sanitize(e)}", 1)
+    pr = probe_creds_exit_ex(cand, getattr(args, "probe_port", 40098),
+                             probe_url=getattr(args, "probe_url", None))
+    _observe(st, pr["ip"], pr["loc"], pr["colo"]); _save_rotate_state(st)
+    pool["next_refill_at"] = now + 600 + random.randint(0, 600)
+    entry = {"identity_id": _identity_id(cand), "created_at": now,
+             "exit_ip": pr["ip"], "loc": pr["loc"], "colo": pr["colo"],
+             "warp_mode": pr["warp"], "last_probe_at": now,
+             "status": "standby"}
+    entry.update(health_score(pr, entry, now=now))
+    if not entry["hard_ok"]:
+        # 探活失败不入池占位: 注销候选(429 记退避), 池槽位不被死条目占
+        ok, note, status = _delete_account_ex(cand)
+        _save_pool(pool)
+        return emit(args, False, {"refilled": False,
+                    "reason": "probe_failed_not_pooled",
+                    "error_code": "RATE_LIMITED_429" if status == 429
+                    else "PROBE_FAILED_ALL_CANDIDATES",
+                    "exit_ip": pr["ip"], "error": _sanitize(pr["error"]),
+                    "candidate_cleanup": note,
+                    **_pool_public(pool, creds, args)},
+                    "补池候选探活失败, 未入池(不占槽位), 候选已清理", 1)
+    iid = entry["identity_id"]
+    d = _pool_dir(); (d / "creds").mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700); os.chmod(d / "creds", 0o700)
+    _write_600(d / "creds" / f"{iid}.json", json.dumps(cand))
+    pool.setdefault("entries", []).append(entry)
+    _save_pool(pool)
+    data = {"refilled": True, "entry": {k: entry.get(k) for k in
+            ("identity_id", "exit_ip", "loc", "colo", "score", "hard_ok")},
+            **_pool_public(pool, creds, args)}
+    return emit(args, True, data,
+                f"已补 1 个 standby 出口 {pr['ip'] or '?'} score={entry['score']}")
+
+def _note_429(st, e):
+    if getattr(e, "status", None) != 429:
+        return None
+    rl = st.get("rate_limit") or {}
+    count = int(rl.get("count", 0)) + 1
+    base = BACKOFF_429[min(count - 1, len(BACKOFF_429) - 1)]
+    # Retry-After 不封顶截断: 服务器说等多久就等多久(可超 3600)
+    wait = max(base, e.retry_after or 0) + _jitter(base)
+    st["rate_limit"] = {"count": count, "until": int(time.time()) + wait,
+                        "last_at": int(time.time()), "wait_seconds": wait,
+                        "suspect_fingerprint": count >= 3}
+    _save_rotate_state(st)
+    return wait
+
+
+# --- tier-0 会话重启(经 socks 监督进程 feeder 重启机制) ---
+def _feeder_state_files():
+    d = home() / "runtime"
+    return sorted(d.glob("feeder-*.json")) if d.is_dir() else []
+
+def _discover_feeder():
+    for f in _feeder_state_files():
+        try:
+            st = json.loads(f.read_text())
+            if st.get("port"):
+                return f"127.0.0.1:{st['port']}"
+        except Exception:
+            continue
+    return ""
+
+def _restart_session(probe_socks, timeout_s=15):
+    """写重启请求文件, 监督进程重启子进程后写 ack。无 feeder 明说跳过。"""
+    if not probe_socks:
+        return {"attempted": False, "reason": "no_feeder"}
+    port = probe_socks.rsplit(":", 1)[-1]
+    d = home() / "runtime"; d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    nonce = hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+    _write_600(d / f"feeder-restart-{port}.json",
+               json.dumps({"nonce": nonce, "requested_at": int(time.time())}))
+    ackp = d / f"feeder-restart-ack-{port}.json"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            ack = json.loads(ackp.read_text())
+            if ack.get("nonce") == nonce:
+                return {"attempted": True, "acked": True, "nonce": nonce}
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return {"attempted": True, "acked": False, "reason": "feeder_ack_timeout"}
+
+def _rotate_defaults(args):
+    g = lambda k, d: getattr(args, k, d)
+    expect = g("expect_ack", "") or ""
+    if isinstance(expect, str):
+        expect = [x.strip() for x in expect.split(",") if x.strip()]
+    return {
+        "attempts": g("attempts", 3),
+        "cooldown": g("cooldown", None), "attempt_gap": g("attempt_gap", 15),
+        "probe_port": g("probe_port", 40098), "probe_socks": g("probe_socks", ""),
+        "skip_old_probe": g("skip_old_probe", False),
+        "keep_old": g("keep_old", False), "force": g("force", False),
+        "no_restart": g("no_restart", False),
+        "restart_only": g("restart_only", False),
+        "require_ip_change": g("require_ip_change", True),
+        "avoid_ips": [x.strip() for x in (g("avoid_ips", "") or "").split(",") if x.strip()],
+        "prefer_loc": (g("prefer_loc", "") or "").upper(),
+        "prefer_colo": (g("prefer_colo", "") or "").upper(),
+        "target_ip": g("target_ip", ""), "probe_url": g("probe_url", None),
+        "source": g("source", "pool_first") or "pool_first",
+        "scope": g("scope", "global") or "global",
+        "drain_seconds": g("drain_seconds", 120),
+        "daily_budget": g("daily_budget", 24),
+        "old_delete_grace": g("old_delete_grace", 86400),
+        "ack_timeout": g("ack_timeout", 0),
+        "expect_ack": list(dict.fromkeys(expect)),
+        "final_probe_timeout": g("final_probe_timeout", 20),
+        "restart_timeout": g("restart_timeout", 15),
+        "prefer_loc_required": g("prefer_loc_required", False),
+    }
+
+def _validate_rotate_options(o):
+    """参数硬上限: 负数/超限/0 静默改义一律报错 INVALID_ARGUMENT。"""
+    _validate_range("attempts", o["attempts"], 1, 6)
+    if o["cooldown"] is not None:
+        _validate_range("cooldown", o["cooldown"], 0, 86400)
+    _validate_range("attempt_gap", o["attempt_gap"], 0, 3600)
+    _validate_range("probe_port", o["probe_port"], 1, 65535)
+    _validate_range("drain_seconds", o["drain_seconds"], 0, 3600)
+    _validate_range("daily_budget", o["daily_budget"], 1, 100)
+    _validate_range("old_delete_grace", o["old_delete_grace"], 0, 30 * 86400)
+    _validate_range("ack_timeout", o["ack_timeout"], 0, 600)
+    _validate_range("final_probe_timeout", o["final_probe_timeout"], 0, 300)
+    _validate_range("restart_timeout", o["restart_timeout"], 1, 120)
+    if o["source"] not in ("pool_first", "pool_only", "fresh_only"):
+        raise CredError(f"source 不合法: {o['source']!r}")
+    _validate_safe_id(o["scope"], "scope")
+    for k in o["expect_ack"]:
+        _validate_safe_id(k, "expect-ack kernel")
+    def _ipv4(v, what):
+        parts = str(v).split(".")
+        if len(parts) != 4 or not all(x.isdigit() and 0 <= int(x) <= 255
+                                      for x in parts):
+            raise CredError(f"{what} 不是合法 IPv4: {v!r}")
+    if o["target_ip"]:
+        _ipv4(o["target_ip"], "target_ip")
+    for ip in o["avoid_ips"]:
+        _ipv4(ip, "avoid_ips")
+    if o["prefer_loc"] and not re.match(r"^[A-Z]{2}$", o["prefer_loc"]):
+        raise CredError(f"prefer_loc 不合法(2 字母地区码): {o['prefer_loc']!r}")
+    if o["prefer_colo"] and not re.match(r"^[A-Z0-9]{3}$", o["prefer_colo"]):
+        raise CredError(f"prefer_colo 不合法(3 字符 colo 码): {o['prefer_colo']!r}")
+    if o["probe_url"]:
+        u = urllib.parse.urlsplit(o["probe_url"])
+        if u.scheme not in ("http", "https") or not u.hostname or u.username:
+            raise CredError("probe_url 须为 http/https URL 且不带账号密码")
+    if o["probe_socks"] and not re.match(r"^[A-Za-z0-9._-]+:\d{1,5}$",
+                                         o["probe_socks"]):
+        raise CredError(f"probe_socks 须为 host:port: {o['probe_socks']!r}")
+    return o
+
+def _candidate_verdict(pr, o, old_pr, plus=False):
+    """三档(tier-0/pool现货/fresh重注册)统一裁决: target_ip/probe_url
+    目标站/avoid/同IP/prefer_loc_required/Plus 降级一律同口径。
+    prefer_loc/prefer_colo 未加 required 时是软偏好(只排序/标注),
+    不因软偏好烧注册额度, 但 tried 里标注 prefer_matched。"""
+    if plus and pr.get("warp") == "on":
+        return "plus_bind_not_effective"
+    if not pr.get("ok"):
+        return "unhealthy"
+    if pr.get("target_ok") is False:
+        return "target_unreachable"
+    if pr.get("ip") in o["avoid_ips"]:
+        return "avoid_ip"
+    if o["require_ip_change"] and old_pr.get("ip") \
+            and pr.get("ip") == old_pr["ip"]:
+        return "same_ip"
+    if o["target_ip"] and pr.get("ip") != o["target_ip"]:
+        return "not_target"
+    if o["prefer_loc_required"] and o["prefer_loc"] \
+            and pr.get("loc") != o["prefer_loc"]:
+        return "loc_mismatch"
+    return "ok"
+
+def _prefer_matched(pr, o):
+    m = []
+    if o["prefer_loc"]:
+        m.append(pr.get("loc") == o["prefer_loc"])
+    if o["prefer_colo"]:
+        m.append(pr.get("colo") == o["prefer_colo"])
+    return all(m) if m else None
+
+def _tried_entry(base, pr, o, verdict, secrets=()):
+    e = dict(base)
+    e.update({"exit_ip": pr.get("ip", ""), "loc": pr.get("loc", ""),
+              "colo": pr.get("colo", ""), "warp": pr.get("warp", ""),
+              "healthy": bool(pr.get("ok")), "verdict": verdict,
+              "target_ok": pr.get("target_ok"),
+              "target_status": pr.get("target_status"),
+              "target_host": _target_host(o.get("probe_url")) or None,
+              "prefer_matched": _prefer_matched(pr, o),
+              "error": _sanitize(pr.get("error", ""), secrets)})
+    return e
+
+def _finish_switch(args, o, old, cand, pr, method, source_used, tried,
+                   old_pr, backup, st, license_note=""):
+    """切换收尾: 原子换凭据 -> feeder 翻转后最终复测 -> 一次性写 manifest
+    -> ack 裁决 -> 旧账号延迟注销(partial 时不排, 保留回滚)。
+    final probe 未过/Plus 降 on/ack 未齐一律 partial 明说, 不报 changed;
+    各步 OSError: 凭据未换成报 failed_rolled_back, 已换成报 partial。"""
+    plus = _is_plus(old)
+    partial_reasons = []
+    warnings_extra = []
+    # Plus 回读失败但探活 warp=plus: 以探活为准回写 account_type
+    if pr.get("warp") == "plus":
+        if cand.get("account_type") in ("free", "", None):
+            cand["account_type"] = old.get("account_type") \
+                if plus else "plus"
+        if cand.get("license_readback") == "unconfirmed":
+            cand["license_readback"] = "confirmed_by_probe"
+            license_note = (license_note + " " if license_note else "") + \
+                "license 回读未确认但探活 warp=plus, 已按 plus 回写"
+    try:
+        save_creds(cand)
+    except OSError as e:
+        return False, {"rotated": False, "result": "failed_rolled_back",
+                       "error_code": "INVALID_ARGUMENT",
+                       "error": f"凭据落盘失败, 未切换: {e}",
+                       "old_exit_ip": old_pr.get("ip", ""), "tried": tried,
+                       "rolled_back": True, "backup": str(backup)}, \
+            f"凭据落盘失败, 未切换仍用旧账号: {e}", 1
+    # 最终出口为准: 有 feeder 时等其翻转后经 feeder 复测
+    final_pr = None; final_failed = False
+    if o.get("probe_socks") and o.get("final_probe_timeout"):
+        deadline = time.time() + o["final_probe_timeout"]
+        while True:
+            try:
+                r = _probe_warp_ex(o["probe_socks"],
+                                   "https://www.cloudflare.com/cdn-cgi/trace", 5)
+            except Exception as e:
+                r = {"ok": False, "ip": "", "loc": "", "colo": "",
+                     "warp": "", "error": str(e)}
+            if r["ok"]:
+                final_pr = r
+                if r["ip"] == pr["ip"] or time.time() >= deadline:
+                    break
+            if time.time() >= deadline:
+                break
+            time.sleep(2)
+        if not final_pr:
+            final_failed = True
+            partial_reasons.append("final_probe_failed")
+            warnings_extra.append("FINAL_PROBE_FAILED")
+    if final_pr and final_pr["ip"] != pr["ip"]:
+        pr = dict(pr, ip=final_pr["ip"], loc=final_pr["loc"],
+                  colo=final_pr["colo"], warp=final_pr["warp"])
+    elif final_pr:
+        pr = dict(pr, warp=final_pr["warp"])
+    if plus and final_pr and final_pr.get("warp") == "on":
+        partial_reasons.append("plus_downgraded_final")
+        warnings_extra.append("PLUS_DOWNGRADED_FINAL")
+    changed = bool(old_pr.get("ip") and pr["ip"] != old_pr["ip"])
+    if final_pr and old_pr.get("ip") and not changed \
+            and o["require_ip_change"]:
+        warnings_extra.append("FINAL_IP_UNCHANGED")
+    man = None; ack_info = {"acks": [], "ack_expected": o["expect_ack"],
+                            "ack_ok": [], "ack_failed": [],
+                            "ack_missing": list(o["expect_ack"]),
+                            "ack_waited": False,
+                            "ack_note": "manifest 未写成, 未等 ack",
+                            "partial": True, "error_code": None}
+    try:
+        man = _write_manifest(o["scope"], cand, pr["ip"], pr["loc"],
+                              pr["colo"], pr["warp"], o["drain_seconds"])
+        ack_info = _await_acks(man, o)
+        if ack_info["partial"]:
+            partial_reasons.append("ack_incomplete")
+        if not ack_info["ack_waited"]:
+            warnings_extra.append("ACK_NOT_WAITED")
+    except (OSError, CredError) as e:
+        partial_reasons.append(f"manifest_failed: {e}")
+    partial = bool(partial_reasons)
+    # partial 不排注销: 旧账号保留作回滚, 明说
+    if partial:
+        delete_note = "旧账号保留未排注销(partial, 留回滚窗口)"
+        delete_scheduled = False
+    else:
+        try:
+            note = _schedule_old_delete(old, o["old_delete_grace"],
+                                        o["keep_old"])
+            delete_note = f"旧账号{note}"
+            delete_scheduled = not o["keep_old"]
+        except (OSError, CredError) as e:
+            delete_note = f"旧账号延迟注销排队失败: {e}"
+            delete_scheduled = False
+            partial = True; partial_reasons.append("schedule_delete_failed")
+    _prune_backups(keep=1)
+    st = _load_rotate_state()
+    cd = COOLDOWN_POOL if source_used == "pool" else COOLDOWN_FRESH
+    if o["cooldown"] is not None:
+        cd = o["cooldown"]
+    st["last_rotate_at"] = int(time.time())
+    st["cooldown_until"] = st["last_rotate_at"] + cd
+    st["cooldown_kind"] = source_used
+    st["history"] = (st.get("history") or [])[-19:] + [
+        {"at": st["last_rotate_at"], "old_ip": old_pr.get("ip", ""),
+         "new_ip": pr["ip"], "method": method, "tried": len(tried)}]
+    try:
+        _save_rotate_state(st)
+    except (OSError, CredError) as e:
+        partial = True; partial_reasons.append(f"state_save_failed: {e}")
+    _, _, budget_left = _budget(st, o["daily_budget"])
+    pool_consumed_same = bool(source_used == "pool" and not changed
+                              and old_pr.get("ip"))
+    if pool_consumed_same:
+        warnings_extra.append("POOL_ENTRY_CONSUMED_IP_UNCHANGED")
+    if partial:
+        result = "partial"
+        if final_failed:
+            error_code = "FINAL_PROBE_FAILED"
+        elif "plus_downgraded_final" in partial_reasons:
+            error_code = "PLUS_BIND_NOT_EFFECTIVE"
+        else:
+            error_code = ack_info.get("error_code")
+    else:
+        result = "changed" if changed else "unchanged"
+        error_code = None
+    data = {"rotated": True, "result": result, "error_code": error_code,
+            "partial_reasons": partial_reasons,
+            "method": method, "source_used": source_used,
+            "old_exit_ip": old_pr.get("ip", ""), "new_exit_ip": pr["ip"],
+            "ip_changed": changed, "identity_changed": True,
+            "identity_rotated": True,
+            "loc": pr["loc"], "colo": pr["colo"], "warp": pr["warp"],
+            "old_loc": old_pr.get("loc", ""), "old_colo": old_pr.get("colo", ""),
+            "tried": tried, "backup": str(backup),
+            "old_account": delete_note,
+            "old_account_delete_scheduled": delete_scheduled,
+            "license": license_note, "account_type": cand.get("account_type"),
+            "license_readback": cand.get("license_readback"),
+            "manifest": man, "follow_acks": ack_info["acks"],
+            "ack_expected": ack_info["ack_expected"],
+            "ack_ok": ack_info["ack_ok"], "ack_failed": ack_info["ack_failed"],
+            "ack_missing": ack_info["ack_missing"],
+            "ack_waited": ack_info["ack_waited"],
+            "ack_note": ack_info["ack_note"],
+            "final_probe": ({"ok": True, "ip": final_pr["ip"],
+                             "warp": final_pr["warp"]} if final_pr else
+                            {"ok": False, "failed": final_failed,
+                             "skipped": not final_failed}),
+            "final_probe_failed": final_failed,
+            "pool_consumed": source_used == "pool",
+            "pool_entry_consumed_same_ip": pool_consumed_same,
+            "drain_seconds": o["drain_seconds"],
+            "existing_connections_may_reset": True,
+            "observed_pool": sorted((st.get("observed_pool") or {}).keys()),
+            "budget_remaining": budget_left, "cooldown_remaining": cd,
+            "warnings": _warnings_for(st, o["probe_url"]) + warnings_extra}
+    msg = (f"rotate {'partial(已切换但未完全确认)' if partial else '完成'}"
+           f"({method}): {old_pr.get('ip') or '?'} -> {pr['ip']} "
+           f"({'IP 已变' if changed else 'IP 未变(明说不假成功)' if old_pr.get('ip') else '旧 IP 未测得'})"
+           f" 地区 {pr['loc'] or '?'} colo {pr['colo'] or '?'}; {delete_note}"
+           + ("; 现货已消耗但最终 IP 未变" if pool_consumed_same else "")
+           + ("; 最终复测未过(final_probe_failed)" if final_failed else "")
+           + (f"; {license_note}" if license_note else "")
+           + "; 已有连接可能断开")
+    return (not partial), data, msg, (1 if partial else 0)
+
+def _rate_limited_result(old_pr, tried, backup, wait, st, o, verdict_note=""):
+    return False, {"rotated": False, "result": "rate_limited",
+                   "error_code": "RATE_LIMITED_429",
+                   "old_exit_ip": old_pr.get("ip", ""), "tried": tried,
+                   "rolled_back": True,
+                   "backup": str(backup) if backup else None,
+                   "cooldown_remaining": wait,
+                   "warnings": _warnings_for(st, o["probe_url"])}, \
+        f"CF API 429 限流{verdict_note}, 立停退避 {wait}s, 仍用旧出口", 1
+
+def _rotate_impl(args):
+    o = _validate_rotate_options(_rotate_defaults(args))
+    old = load_creds()
+    if not old:
+        return False, {"result": "failed_rolled_back",
+                       "error_code": "INVALID_ARGUMENT",
+                       "error": "无凭据, 先 register"}, "无凭据, 先 register", 3
+    _process_pending_delete()
+    st = _load_rotate_state()
+    now = int(time.time())
+    secrets = [old.get("license", ""), old.get("token", ""),
+               old.get("private_key", ""), old.get("account_id", ""),
+               o["probe_url"] or ""]
+    # 429/预算: force 永不绕(预算在真正注册前扣, 这里先查 429+预算余量;
+    # tier-0/pool 现货不耗预算, 预算耗尽仍可走这两档)
+    rl = st.get("rate_limit") or {}
+    if now < rl.get("until", 0):
+        return False, {"result": "rate_limited", "error_code":
+                       "REGISTRATION_REJECTED_SUSPECT_FINGERPRINT"
+                       if rl.get("suspect_fingerprint") else "RATE_LIMITED_429",
+                       "cooldown_remaining": rl["until"] - now,
+                       "warnings": _warnings_for(st, o["probe_url"])}, \
+            f"429 退避中, 还需等 {rl['until']-now}s(--force 不绕 429)", 2
+    _, _, budget_left = _budget(st, o["daily_budget"])
+    cd_until = st.get("cooldown_until", 0)
+    if not cd_until and st.get("last_rotate_at"):
+        cd_until = st["last_rotate_at"] + (o["cooldown"] or COOLDOWN_FRESH)
+    if not o["force"] and now < cd_until:
+        return False, {"result": "cooldown", "error_code": "COOLDOWN_ACTIVE",
+                       "cooldown_remaining": cd_until - now,
+                       "budget_remaining": budget_left,
+                       "warnings": _warnings_for(st, o["probe_url"])}, \
+            f"限频: 冷却还需 {cd_until-now}s; 确需立即换加 --force(不绕429/预算)", 2
+    probe_socks = o["probe_socks"] or _discover_feeder()
+    o["probe_socks"] = probe_socks
+    old_pr = {"ok": False, "ip": "", "loc": "", "colo": "", "warp": "",
+              "target_ok": None, "target_status": None, "error": ""}
+    if probe_socks:
+        for _ in range(2):  # 瞬时空探活重试一次, 不单次判死
+            old_pr = _probe_warp_ex(probe_socks,
+                                    "https://www.cloudflare.com/cdn-cgi/trace", 10)
+            if old_pr["ok"]:
+                break
+            time.sleep(1)
+    if not old_pr["ip"] and not o["skip_old_probe"] and not probe_socks:
+        old_pr = probe_creds_exit_ex(old, o["probe_port"])
+    _observe(st, old_pr["ip"], old_pr["loc"], old_pr["colo"])
+    _save_rotate_state(st)
+    avoid = set(o["avoid_ips"]) | ({old_pr["ip"]} if old_pr["ip"] else set())
+    tried = []
+    plus = _is_plus(old)
+    if o["prefer_loc"] and o["prefer_loc_required"]:
+        locs = {e.get("loc") for e in (st.get("observed_pool") or {}).values()}
+        if len(st.get("observed_pool") or {}) >= 2 and locs == {old_pr["loc"]} \
+                and o["prefer_loc"] != old_pr["loc"]:
+            return False, {"result": "loc_unreachable",
+                           "error_code": "LOC_UNREACHABLE_FROM_THIS_INGRESS",
+                           "old_exit_ip": old_pr["ip"], "tried": tried,
+                           "observed_pool": sorted(st["observed_pool"]),
+                           "warnings": _warnings_for(st, o["probe_url"])}, \
+                "本接入点地区恒定, rotate 换不了地区(需落地链/Dedicated Egress)", 1
+    # ---- tier-0 会话重启(统一裁决: target/avoid/probe_url/prefer/plus) ----
+    tier0_transient = False
+    if not o["no_restart"]:
+        rs = _restart_session(probe_socks, o["restart_timeout"])
+        if not rs["attempted"]:
+            tried.append({"tier": 0, "method": "restart", "skipped": True,
+                          "reason": "no_feeder", "verdict": "skipped",
+                          "note": "无 socks 监督进程/feeder, tier-0 跳过"})
+        elif rs.get("acked"):
+            new_pr = None
+            for attempt in range(3):  # 单次空不判死, 重试 2 次
+                new_pr = _probe_warp_ex(
+                    probe_socks, "https://www.cloudflare.com/cdn-cgi/trace", 10)
+                if new_pr["ok"]:
+                    break
+                if attempt < 2:
+                    time.sleep(2)
+            new_pr.setdefault("target_ok", None)
+            new_pr.setdefault("target_status", None)
+            if new_pr["ok"] and o["probe_url"]:
+                try:
+                    _, tcode, _ = _curl_via_socks(probe_socks, o["probe_url"], 10)
+                    new_pr["target_status"] = tcode
+                    new_pr["target_ok"] = 200 <= tcode < 400
+                except Exception as e:
+                    new_pr["target_ok"] = False
+                    new_pr["error"] = f"目标站探活失败: {_sanitize(e, secrets)}"
+            _observe(st, new_pr["ip"], new_pr["loc"], new_pr["colo"])
+            _save_rotate_state(st)
+            verdict = _candidate_verdict(new_pr, o, old_pr, plus=plus)
+            if not new_pr["ok"]:
+                tier0_transient = True
+                verdict = "transient_probe_failed"
+            tried.append(_tried_entry({"tier": 0, "method": "restart"},
+                                      new_pr, o, verdict, secrets))
+            if verdict == "ok":
+                man = _write_manifest(o["scope"], old, new_pr["ip"],
+                                      new_pr["loc"], new_pr["colo"],
+                                      new_pr["warp"], o["drain_seconds"])
+                ack_info = _await_acks(man, o)
+                st = _load_rotate_state()
+                st["last_rotate_at"] = int(time.time())
+                st["cooldown_until"] = st["last_rotate_at"] + COOLDOWN_POOL
+                st["cooldown_kind"] = "restart"; _save_rotate_state(st)
+                partial = ack_info["partial"]
+                data = {"rotated": True,
+                        "result": "partial" if partial else "changed",
+                        "error_code": ack_info["error_code"],
+                        "method": "restart", "source_used": "restart",
+                        "old_exit_ip": old_pr["ip"],
+                        "new_exit_ip": new_pr["ip"],
+                        "ip_changed": True, "identity_changed": False,
+                        "identity_rotated": False,
+                        "loc": new_pr["loc"], "colo": new_pr["colo"],
+                        "warp": new_pr["warp"],
+                        "tried": tried, "manifest": man,
+                        "follow_acks": ack_info["acks"],
+                        "ack_expected": ack_info["ack_expected"],
+                        "ack_ok": ack_info["ack_ok"],
+                        "ack_failed": ack_info["ack_failed"],
+                        "ack_missing": ack_info["ack_missing"],
+                        "ack_waited": ack_info["ack_waited"],
+                        "ack_note": ack_info["ack_note"],
+                        "existing_connections_may_reset": True,
+                        "observed_pool": sorted((st.get("observed_pool") or {}).keys()),
+                        "budget_remaining": budget_left,
+                        "warnings": _warnings_for(st, o["probe_url"])
+                        + ([] if ack_info["ack_waited"] else ["ACK_NOT_WAITED"])}
+                return (not partial), data, \
+                    (f"rotate {'partial(已换 IP 但 ack 未齐)' if partial else '完成'}"
+                     f"(restart 会话重启重抽, 未换身份): "
+                     f"{old_pr['ip']} -> {new_pr['ip']} "
+                     f"地区 {new_pr['loc']}; 已有连接可能断开"), \
+                    (1 if partial else 0)
+        else:
+            tier0_transient = True
+            tried.append({"tier": 0, "method": "restart", "skipped": True,
+                          "verdict": "transient_probe_failed",
+                          "reason": rs.get("reason", "restart_failed")})
+    if o["restart_only"]:
+        # 瞬时失败/无 feeder 冷却降级 120, 健康但未变 600, 不置 1800
+        cd = 120 if (tier0_transient or not probe_socks) else COOLDOWN_FRESH
+        st = _load_rotate_state()
+        st["cooldown_until"] = int(time.time()) + cd
+        st["cooldown_kind"] = "unchanged"; _save_rotate_state(st)
+        return False, {"rotated": False, "result": "unchanged",
+                       "method": "restart", "old_exit_ip": old_pr["ip"],
+                       "new_exit_ip": old_pr["ip"], "ip_changed": False,
+                       "identity_changed": False, "tried": tried,
+                       "cooldown_remaining": cd,
+                       "warnings": _warnings_for(st, o["probe_url"])
+                       + (["NO_FEEDER_TIER0_SKIPPED"] if not probe_socks else [])
+                       + (["TIER0_TRANSIENT_PROBE"] if tier0_transient else [])}, \
+            "restart-only: 会话重启后出口未变/瞬时探活失败, 未重注册", 1
+    backup = _backup_creds(old)
+    # ---- standby 现货(统一裁决 + 复探回写 + bind 成败回写池文件) ----
+    if o["source"] in ("pool_first", "pool_only"):
+        pool = _load_pool()
+        entries = [e for e in pool.get("entries", []) if e.get("hard_ok")]
+        def sort_key(e):
+            bonus = 0
+            if o["prefer_loc"] and e.get("loc") == o["prefer_loc"]: bonus += 10
+            if o["prefer_colo"] and e.get("colo") == o["prefer_colo"]: bonus += 10
+            if o["target_ip"] and e.get("exit_ip") == o["target_ip"]: bonus += 100
+            return e.get("score", 0) + bonus
+        entries.sort(key=sort_key, reverse=True)
+        for e in entries:
+            known_ip = e.get("exit_ip") or ""
+            # 已知出口先裁决: 不为注定不合格的现货烧 bind/探活
+            known_verdict = None
+            if known_ip in o["avoid_ips"]:
+                known_verdict = "known_avoid_ip"
+            elif o["require_ip_change"] and old_pr["ip"] and known_ip == old_pr["ip"]:
+                known_verdict = "known_same_ip"
+            elif o["target_ip"] and known_ip != o["target_ip"]:
+                known_verdict = "known_not_target"
+            elif o["prefer_loc_required"] and o["prefer_loc"] \
+                    and e.get("loc") != o["prefer_loc"]:
+                known_verdict = "known_loc_mismatch"
+            if known_verdict:
+                tried.append({"source": "pool", "identity_id": e["identity_id"],
+                              "exit_ip": known_ip, "loc": e.get("loc"),
+                              "colo": e.get("colo"), "verdict": known_verdict,
+                              "target_ok": None,
+                              "target_host": _target_host(o["probe_url"]) or None})
+                continue
+            cf = _pool_dir() / "creds" / f"{e['identity_id']}.json"
+            try:
+                cand = json.loads(cf.read_text())
+            except Exception as ex:
+                e["hard_ok"] = False; e["status"] = "creds_corrupt"
+                e["last_error"] = _sanitize(ex)
+                _save_pool(pool)
+                tried.append({"source": "pool", "identity_id": e["identity_id"],
+                              "verdict": "creds_corrupt",
+                              "error": _sanitize(ex)})
+                continue
+            license_note = ""
+            if plus:
+                try:
+                    at = bind_license(cand, old["license"])
+                    license_note = (f"license 已重绑 account_type={at}"
+                                    if at else
+                                    "license 已提交回读未确认, 以探活 warp=plus 为准")
+                except Exception as ex:
+                    # bind 成败都回写池文件标注, 坏候选不留未标注槽位
+                    e["license_bound"] = cand.get("license") == old["license"]
+                    e["account_type"] = cand.get("account_type")
+                    e["status"] = "plus_bind_failed"
+                    e["hard_ok"] = False
+                    e["last_error"] = _sanitize(ex, secrets)
+                    e["last_probe_at"] = int(time.time())
+                    _write_600(cf, json.dumps(cand)); _save_pool(pool)
+                    code = _classify_cf_error(ex)
+                    tried.append({"source": "pool",
+                                  "identity_id": e["identity_id"],
+                                  "verdict": "plus_bind_failed",
+                                  "error_code": code,
+                                  "error": _sanitize(ex, secrets)})
+                    if getattr(ex, "status", None) == 429:
+                        wait = _note_429(_load_rotate_state(), ex)
+                        return _rate_limited_result(old_pr, tried, backup,
+                                                    wait, st, o,
+                                                    "(pool Plus bind)")
+                    if code == "PLUS_DEVICE_LIMIT":
+                        return False, {"rotated": False, "result": "unchanged",
+                                       "error_code": "PLUS_DEVICE_LIMIT",
+                                       "old_exit_ip": old_pr["ip"],
+                                       "tried": tried, "rolled_back": True,
+                                       "backup": str(backup),
+                                       "warnings": _warnings_for(st, o["probe_url"])}, \
+                            "Plus 设备数已达上限, 立停不继续烧候选, 仍用旧出口", 1
+                    continue
+                # bind 成功立即回写池凭据文件(已绑标注), 后续探活失败也不丢
+                e["license_bound"] = True
+                e["account_type"] = cand.get("account_type")
+                e["license_readback"] = cand.get("license_readback")
+                _write_600(cf, json.dumps(cand)); _save_pool(pool)
+            pr = probe_creds_exit_ex(cand, o["probe_port"],
+                                     probe_url=o["probe_url"],
+                                     expect_plus=plus)
+            _observe(st, pr["ip"], pr["loc"], pr["colo"]); _save_rotate_state(st)
+            verdict = _candidate_verdict(pr, o, old_pr, plus=plus)
+            # 复探结果回写 entry: prune 能删死条目, 状态不 stale
+            hs = health_score(pr, e, prefer_loc=o["prefer_loc"])
+            e.update({"exit_ip": pr["ip"] or e.get("exit_ip"),
+                      "loc": pr["loc"] or e.get("loc"),
+                      "colo": pr["colo"] or e.get("colo"),
+                      "warp_mode": pr["warp"] or e.get("warp_mode"),
+                      "last_probe_at": int(time.time()),
+                      "hard_ok": hs["hard_ok"], "score": hs["score"],
+                      "reputation_unverified": hs["reputation_unverified"],
+                      "target_ok": pr.get("target_ok"),
+                      "status": "standby" if hs["hard_ok"] else "unhealthy"})
+            tried.append(_tried_entry(
+                {"source": "pool", "identity_id": e["identity_id"]},
+                pr, o, verdict, secrets))
+            if verdict != "ok":
+                _save_pool(pool)
+                continue
+            pool["entries"] = [x for x in pool["entries"]
+                               if x["identity_id"] != e["identity_id"]]
+            _save_pool(pool)
+            try: cf.unlink()
+            except OSError: pass
+            return _finish_switch(args, o, old, cand, pr, "pool", "pool",
+                                  tried, old_pr, backup, st, license_note)
+        if o["source"] == "pool_only":
+            st = _load_rotate_state()
+            st["cooldown_until"] = int(time.time()) + COOLDOWN_FAIL
+            st["cooldown_kind"] = "unchanged"; _save_rotate_state(st)
+            _prune_backups(keep=1)
+            return False, {"rotated": False, "result": "pool_exhausted_known_ips"
+                           if pool.get("entries") else "unchanged",
+                           "error_code": "POOL_EXHAUSTED_KNOWN_IPS"
+                           if pool.get("entries") else "POOL_EMPTY",
+                           "old_exit_ip": old_pr["ip"], "tried": tried,
+                           "rolled_back": True, "backup": str(backup),
+                           "warnings": _warnings_for(st, o["probe_url"])}, \
+                "pool-only: 现货无合格候选(池空/全在避开集/全坏), 仍用旧出口", 1
+    # ---- 重注册候选 ----
+    _, _, budget_left = _budget(_load_rotate_state(), o["daily_budget"])
+    if budget_left <= 0:
+        _prune_backups(keep=1)
+        return False, {"rotated": False, "result": "failed_rolled_back",
+                       "error_code": "REGISTRATION_BUDGET_EXHAUSTED",
+                       "old_exit_ip": old_pr["ip"], "tried": tried,
+                       "rolled_back": True, "budget_remaining": 0,
+                       "warnings": _warnings_for(st, o["probe_url"])}, \
+            "日注册预算已用完(--force 不绕预算), 仍用旧出口", 2
+    seen_ips = []
+    for i in range(o["attempts"]):
+        if i:
+            time.sleep(o["attempt_gap"])
+        st = _load_rotate_state()
+        if not _budget_consume(st, o["daily_budget"]):
+            _save_rotate_state(st)
+            tried.append({"attempt": i + 1, "verdict": "budget_exhausted"})
+            break
+        _save_rotate_state(st)
+        try:
+            cand = register_new_account()
+        except CredError as e:
+            tried.append({"attempt": i + 1, "verdict": "register_failed",
+                          "error": _sanitize(e, secrets), "status": e.status})
+            if e.status == 429:
+                wait = _note_429(_load_rotate_state(), e)
+                _prune_backups(keep=1)
+                return _rate_limited_result(old_pr, tried, backup, wait, st, o)
+            continue
+        license_note = ""
+        if plus:
+            try:
+                at = bind_license(cand, old["license"])
+                license_note = (f"license 已重绑 account_type={at}" if at else
+                                "license 已提交回读未确认, 以探活 warp=plus 为准")
+            except Exception as ex:
+                code = _classify_cf_error(ex)
+                tried.append({"attempt": i + 1, "verdict": "plus_bind_failed",
+                              "error_code": code,
+                              "error": _sanitize(ex, secrets)})
+                if getattr(ex, "status", None) == 429:
+                    wait = _note_429(_load_rotate_state(), ex)
+                    _prune_backups(keep=1)
+                    return _rate_limited_result(old_pr, tried, backup,
+                                                wait, st, o, "(Plus bind)")
+                _delete_account_ex(cand)
+                if code == "PLUS_DEVICE_LIMIT":
+                    _prune_backups(keep=1)
+                    return False, {"rotated": False, "result": "unchanged",
+                                   "error_code": "PLUS_DEVICE_LIMIT",
+                                   "old_exit_ip": old_pr["ip"],
+                                   "tried": tried, "rolled_back": True,
+                                   "backup": str(backup),
+                                   "warnings": _warnings_for(st, o["probe_url"])}, \
+                        "Plus 设备数已达上限, 立停不继续注册, 仍用旧出口", 1
+                continue
+        pr = probe_creds_exit_ex(cand, o["probe_port"],
+                                 probe_url=o["probe_url"], expect_plus=plus)
+        _observe(st, pr["ip"], pr["loc"], pr["colo"]); _save_rotate_state(st)
+        if pr["ip"]:
+            seen_ips.append(pr["ip"])
+        verdict = _candidate_verdict(pr, o, old_pr, plus=plus)
+        entry = _tried_entry({"attempt": i + 1, "source": "fresh"},
+                             pr, o, verdict, secrets)
+        entry["changed"] = bool(pr["ip"] and old_pr["ip"]
+                                and pr["ip"] != old_pr["ip"])
+        tried.append(entry)
+        if verdict == "ok":
+            return _finish_switch(args, o, old, cand, pr, "register", "fresh",
+                                  tried, old_pr, backup, st, license_note)
+        ok_del, del_note, del_status = _delete_account_ex(cand)
+        if del_status == 429:
+            wait = (_load_rotate_state().get("rate_limit") or {}).get(
+                "until", int(time.time())) - int(time.time())
+            _prune_backups(keep=1)
+            return _rate_limited_result(old_pr, tried, backup, max(0, wait),
+                                        st, o, "(候选注销)")
+        known = set((st.get("observed_pool") or {}).keys())
+        if known and known <= (avoid | set(seen_ips)) and len(seen_ips) >= 2 \
+                and verdict in ("same_ip", "avoid_ip"):
+            st = _load_rotate_state()
+            st["cooldown_until"] = int(time.time()) + COOLDOWN_FAIL
+            st["cooldown_kind"] = "pool_exhausted"; _save_rotate_state(st)
+            _prune_backups(keep=1)
+            return False, {"rotated": False,
+                           "result": "pool_exhausted_known_ips",
+                           "error_code": "POOL_EXHAUSTED_KNOWN_IPS",
+                           "old_exit_ip": old_pr["ip"], "tried": tried,
+                           "ip_changed": False, "identity_changed": False,
+                           "rolled_back": True, "backup": str(backup),
+                           "observed_pool": sorted(known),
+                           "warnings": _warnings_for(st, o["probe_url"])}, \
+                ("池已探尽: 已知出口全在避开集/重复同 IP, 提前停不再烧注册额度; "
+                 "下一步: 等池变化/落地链换源/换接入服务器/Dedicated Egress"), 1
+    st = _load_rotate_state()
+    st["last_rotate_at"] = int(time.time())
+    st["cooldown_until"] = st["last_rotate_at"] + \
+        (o["cooldown"] if o["cooldown"] is not None else COOLDOWN_FAIL)
+    st["cooldown_kind"] = "unchanged"; _save_rotate_state(st)
+    _prune_backups(keep=1)
+    _, _, budget_left = _budget(st, o["daily_budget"])
+    return False, {"rotated": False, "result": "unchanged",
+                   "error_code": "TARGET_NOT_REACHED" if o["target_ip"]
+                   else "PROBE_FAILED_ALL_CANDIDATES",
+                   "old_exit_ip": old_pr["ip"], "new_exit_ip": old_pr["ip"],
+                   "ip_changed": False, "identity_changed": False,
+                   "tried": tried, "backup": str(backup), "rolled_back": True,
+                   "observed_pool": sorted((st.get("observed_pool") or {}).keys()),
+                   "budget_remaining": budget_left,
+                   "warnings": _warnings_for(st, o["probe_url"])}, \
+        "rotate 未换成: 候选均同 IP/不健康/注册失败, 仍用旧账号出口(未切换)", 1
+
+def _rotate_plan(args):
+    """dry-run: 查阻断项(429/冷却/预算/池/已知池)并认幂等键,
+    不注册/不切换/不耗冷却/不扣预算。"""
+    o = _validate_rotate_options(_rotate_defaults(args))
+    st = _load_rotate_state()
+    known = sorted((st.get("observed_pool") or {}).keys())
+    pool = _load_pool()
+    _, _, budget_left = _budget(st, o["daily_budget"])
+    now = int(time.time())
+    blockers = []
+    rl = st.get("rate_limit") or {}
+    if now < rl.get("until", 0):
+        blockers.append({"kind": "rate_limited_429",
+                         "wait_seconds": rl["until"] - now})
+    if not o["force"] and now < st.get("cooldown_until", 0):
+        blockers.append({"kind": "cooldown",
+                         "wait_seconds": st["cooldown_until"] - now})
+    if budget_left <= 0 and o["source"] != "pool_only" and not o["restart_only"]:
+        blockers.append({"kind": "registration_budget_exhausted",
+                         "note": "tier-0/pool 现货仍可走, fresh 注册会被拦"})
+    hard = [e for e in pool.get("entries", []) if e.get("hard_ok")]
+    if o["source"] == "pool_only" and not hard:
+        blockers.append({"kind": "pool_empty_or_unhealthy"})
+    if known and set(known) <= set(o["avoid_ips"]):
+        blockers.append({"kind": "known_pool_all_avoided",
+                         "observed_pool": known})
+    idem = getattr(args, "idempotency_key", "") or ""
+    idem_info = {"key_present": bool(idem), "would_replay": False}
+    if idem:
+        saved = (st.get("idempotency") or {}).get(idem)
+        if saved:
+            if saved.get("args_hash") and \
+                    saved["args_hash"] != _rotate_args_hash(o):
+                idem_info["args_mismatch"] = True
+                blockers.append({"kind": "idempotency_key_args_mismatch"})
+            else:
+                idem_info["would_replay"] = True
+                idem_info["operation_id"] = saved.get("operation_id")
+    avoid_n = len(set(o["avoid_ips"]))
+    p_one = max(0.0, (len(known) - avoid_n - 1) / len(known)) if known else None
+    p_any = (1 - (1 - p_one) ** o["attempts"]) if p_one is not None else None
+    return {"dry_run": True, "result": "unchanged",
+            "blockers": blockers, "would_block": bool(blockers),
+            "idempotency": idem_info,
+            "plan": {
+                "tier0_restart": not o["no_restart"],
+                "source": o["source"], "attempts": o["attempts"],
+                "require_ip_change": o["require_ip_change"],
+                "target_ip": o["target_ip"] or None,
+                "target_host": _target_host(o["probe_url"]) or None,
+                "expect_ack": o["expect_ack"],
+                "pool_size": len(pool.get("entries", [])),
+                "pool_hard_ok": len(hard),
+                "observed_pool": known, "budget_remaining": budget_left,
+                "cooldown_remaining": max(0, st.get("cooldown_until", 0) - now),
+                "rate_limit_remaining": max(0, rl.get("until", 0) - now),
+                "pending_delete_count": len(_load_pending()),
+                "expected_success_probability": p_any,
+                "note": "dry-run 不注册/不切换/不耗冷却/不扣预算; "
+                        "概率按已知池粗估, 池外新 IP 无法预知"},
+            "warnings": _warnings_for(st, o["probe_url"])}
+
+def _normalize_rotate_data(data):
+    """rotate 结果字段归一化: identity_rotated 与 identity_changed 恒一致
+    (身份是否已换); rotated 仅保留兼容, 表示执行了切换动作(换身份或
+    tier-0 会话重启), 不等于 IP 已变 -- rotated=true 可与
+    result=unchanged/ip_changed=false 并存(换了身份但出口 IP 没变)。
+    调用方判断成败以 result/ip_changed 为准, 判断身份以
+    identity_rotated/identity_changed 为准, 不要只看 rotated。"""
+    data = dict(data)
+    data["identity_changed"] = bool(data.get("identity_changed", False))
+    data["identity_rotated"] = data["identity_changed"]
+    data.setdefault("rotated", data["identity_rotated"])
+    return data
+
+def _rotate_args_hash(o):
+    keys = ["attempts", "cooldown", "attempt_gap", "probe_port",
+            "probe_socks", "skip_old_probe", "keep_old", "force",
+            "no_restart", "restart_only", "require_ip_change", "avoid_ips",
+            "prefer_loc", "prefer_colo", "target_ip", "probe_url",
+            "source", "scope", "drain_seconds", "daily_budget",
+            "old_delete_grace", "ack_timeout", "expect_ack",
+            "final_probe_timeout", "restart_timeout", "prefer_loc_required"]
+    canon = {k: o.get(k) for k in keys}
+    return hashlib.sha256(json.dumps(canon, sort_keys=True,
+                                     ensure_ascii=False).encode()).hexdigest()
+
+def _idem_lookup(st, idem, args_hash):
+    """返回 (saved_or_None, mismatch_bool)。旧记录无 hash 兼容放行。"""
+    if not idem:
+        return None, False
+    saved = (st.get("idempotency") or {}).get(idem)
+    if not saved:
+        return None, False
+    if saved.get("args_hash") and saved["args_hash"] != args_hash:
+        return saved, True
+    return saved, False
+
+def cmd_rotate(args):
+    t0 = time.time()
+    try:
+        o = _validate_rotate_options(_rotate_defaults(args))
+        op_id = getattr(args, "operation_id", "") or \
+            hashlib.sha256(os.urandom(16)).hexdigest()[:16]
+        _validate_safe_id(op_id, "operation_id")
+        idem = getattr(args, "idempotency_key", "") or ""
+        if idem and not re.match(r"^[A-Za-z0-9_.:-]{1,128}$", idem):
+            raise CredError("idempotency_key 不合法(1-128 位字母/数字/._:-)")
+    except CredError as e:
+        return emit(args, False, _normalize_rotate_data(
+                    {"result": "failed_rolled_back",
+                     "error_code": "INVALID_ARGUMENT", "error": str(e)}),
+                    str(e), 2)
+    args_hash = _rotate_args_hash(o)
+    try:
+        st = _load_rotate_state()
+    except CredError as e:
+        return emit(args, False, _normalize_rotate_data(
+                    {"result": "failed_rolled_back",
+                     "error_code": "STATE_CORRUPT", "error": str(e)}),
+                    str(e), 2)
+    saved, mismatch = _idem_lookup(st, idem, args_hash)
+    if mismatch:
+        return emit(args, False, _normalize_rotate_data(
+                    {"result": "failed_rolled_back",
+                     "error_code": "IDEMPOTENCY_KEY_ARGS_MISMATCH",
+                     "operation_id": saved.get("operation_id")}),
+                    "幂等键已用于不同参数, 拒绝复用(换新键或用原参数)", 2)
+    if saved:
+        data = _normalize_rotate_data(saved["data"])
+        data["idempotent_replay"] = True
+        data["operation_id"] = saved["operation_id"]
+        return emit(args, saved["ok"], data, saved["message"], saved["rc"])
+    if getattr(args, "dry_run", False):
+        try:
+            data = _normalize_rotate_data(_rotate_plan(args))
+        except CredError as e:
+            return emit(args, False, _normalize_rotate_data(
+                        {"result": "failed_rolled_back",
+                         "error_code": "STATE_CORRUPT", "error": str(e)}),
+                        str(e), 2)
+        data["operation_id"] = op_id
+        return emit(args, True, data,
+                    "dry-run 计划(未注册未切换)"
+                    + (f"; 阻断项 {len(data['blockers'])} 个"
+                       if data["blockers"] else ""))
+    if getattr(args, "async_run", False):
+        return _rotate_async(args, op_id)
+    try:
+        with _state_lock():
+            # 锁内复查幂等: 并发同键先完成者已落盘, 后来者直接回放
+            saved, mismatch = _idem_lookup(_load_rotate_state(), idem,
+                                           args_hash)
+            if mismatch:
+                return emit(args, False, _normalize_rotate_data(
+                            {"result": "failed_rolled_back",
+                             "error_code": "IDEMPOTENCY_KEY_ARGS_MISMATCH"}),
+                            "幂等键已用于不同参数, 拒绝复用", 2)
+            if saved:
+                data = _normalize_rotate_data(saved["data"])
+                data["idempotent_replay"] = True
+                data["operation_id"] = saved["operation_id"]
+                return emit(args, saved["ok"], data, saved["message"],
+                            saved["rc"])
+            try:
+                ok, data, msg, rc = _rotate_impl(args)
+            except CredError as e:
+                ok, rc = False, 2
+                data = {"result": "failed_rolled_back",
+                        "error_code": "STATE_CORRUPT", "error": str(e)}
+                msg = str(e)
+            data = _normalize_rotate_data(data); data["operation_id"] = op_id
+            old = load_creds() or {}
+            _audit({"at": int(time.time()), "operation_id": op_id,
+                    "trigger": getattr(args, "trigger", "manual"),
+                    "scope": data.get("manifest", {}).get("scope", "global")
+                    if isinstance(data.get("manifest"), dict) else "global",
+                    "result": data.get("result"), "method": data.get("method"),
+                    "old_exit_ip": data.get("old_exit_ip"),
+                    "new_exit_ip": data.get("new_exit_ip"),
+                    "colo": data.get("colo"), "loc": data.get("loc"),
+                    "target_host": _target_host(o["probe_url"]) or None,
+                    "tried": [{"verdict": t.get("verdict"),
+                               "exit_ip": t.get("exit_ip"),
+                               "target_ok": t.get("target_ok")}
+                              for t in data.get("tried", [])
+                              if isinstance(t, dict)],
+                    "duration_s": round(time.time() - t0, 2),
+                    "budget_remaining": data.get("budget_remaining"),
+                    "identity_hash": _identity_id(old)},
+                   secrets=[old.get("license", ""), old.get("token", ""),
+                            old.get("private_key", ""),
+                            old.get("account_id", ""), o["probe_url"] or ""])
+            # 幂等记录锁内落盘: 并发同键不会重复注册
+            if idem:
+                st = _load_rotate_state()
+                idem_map = st.setdefault("idempotency", {})
+                idem_map[idem] = {"operation_id": op_id, "ok": ok,
+                                  "data": data, "message": msg, "rc": rc,
+                                  "args_hash": args_hash,
+                                  "at": int(time.time())}
+                st["idempotency"] = dict(list(idem_map.items())[-50:])
+                _save_rotate_state(st)
+            if getattr(args, "operation_id", ""):
+                _write_operation(op_id, {"operation_id": op_id, "status":
+                                 "done" if ok else "failed", "ok": ok,
+                                 "data": data, "message": msg, "rc": rc,
+                                 "finished_at": int(time.time())})
+            _prune_backups(keep=1)
+            return emit(args, ok, data, msg, rc)
+    except LockBusy:
+        return emit(args, False, _normalize_rotate_data(
+                    {"result": "unchanged",
+                     "error_code": "ROTATE_IN_PROGRESS",
+                     "operation_id": op_id,
+                     "idempotency_in_progress": bool(idem)}),
+                    "已有 rotate 进行中(锁被持有), 不并发执行; "
+                    "同幂等键稍后重试将回放首次结果", 2)
+
+def _operations_dir():
+    d = home() / "state" / "operations"; d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700); return d
+
+def _write_operation(op_id, rec):
+    _validate_safe_id(op_id, "operation_id")
+    _write_600(_operations_dir() / f"{op_id}.json",
+               json.dumps(rec, ensure_ascii=False))
+
+def _rotate_async(args, op_id):
+    """异步: 子进程执行同一 CLI(去掉 --async), 状态查 operation 子命令。
+    调用方超时 != 取消。"""
+    _validate_safe_id(op_id, "operation_id")
+    argv = [a for a in sys.argv[1:] if a != "--async"]
+    if "rotate" not in argv:
+        argv = ["rotate", "--json"]
+    argv += ["--operation-id", op_id]
+    _write_operation(op_id, {"operation_id": op_id, "status": "running",
+                             "started_at": int(time.time())})
+    logp = _operations_dir() / f"{op_id}.log"
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__)] + argv,
+                            stdout=open(logp, "w"), stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    data = {"operation_id": op_id, "status": "running", "pid": proc.pid,
+            "note": "异步执行中, 用 operation <id> 查询; 调用方超时不等于取消"}
+    return emit(args, True, data, f"rotate 异步已启动 operation={op_id}")
+
+def cmd_operation(args):
+    try:
+        _validate_safe_id(args.operation_id, "operation_id")
+    except CredError as e:
+        return err(args, str(e), 2)
+    p = home() / "state" / "operations" / f"{args.operation_id}.json"
+    if not p.is_file():
+        return err(args, f"operation 不存在: {args.operation_id}", 3)
+    rec = _load_json_state(p, "operation")
+    return emit(args, True, rec, f"operation {args.operation_id} {rec.get('status')}")
+
+
+def _make_before_break(spawn, new_c, old_proc, port, probe=None, tries=20):
+    """新 feeder 备用端口探活后翻转主端口; 失败保留旧 feeder。
+    返回 (proc, flipped)。存量连接在翻转瞬间仍可能断(出口 IP 变)。"""
+    probe = probe or (lambda hp: _probe_warp_ex(
+        hp, "https://www.cloudflare.com/cdn-cgi/trace", 5))
+    standby = port + 1 if port < 65535 else port - 1
+    new_proc = spawn(new_c, standby)
+    ok = False
+    for _ in range(tries):
+        if new_proc.poll() is not None:
+            break
+        if probe(f"127.0.0.1:{standby}")["ok"]:
+            ok = True; break
+        time.sleep(1)
+    def stop(proc):
+        proc.terminate()
+        try: proc.wait(timeout=5)
+        except Exception: proc.kill()
+    if not ok:
+        stop(new_proc)
+        print("新 feeder 备用端口探活未过, 保留旧出口(make-before-break)", flush=True)
+        return old_proc, False
+    stop(new_proc); stop(old_proc)
+    return spawn(new_c, port), True
+
+# ---------- socks: 浏览器/本地程序 WARP 出口 ----------
+def cmd_socks(args):
+    c = load_creds()
+    if not c:
+        return err(args, "无凭据, 先 register", 3)
+    port = args.port
+    if not (1 <= port <= 65535):
+        return err(args, f"--port 不合法: {port}", 2)
+    if args.chromium_args:
+        return emit(args, True,
+                    {"proxy_server": f"socks5://127.0.0.1:{port}",
+                     "chromium_args": [f"--proxy-server=socks5://127.0.0.1:{port}",
+                                       "--proxy-bypass-list=<-loopback>"]},
+                    f"--proxy-server=socks5://127.0.0.1:{port}")
+    if args.print_config:
+        cfg = socks_config(c, port)
+        return emit(args, True, {"config": cfg, "listen": f"127.0.0.1:{port}"},
+                    json.dumps(cfg, indent=2, ensure_ascii=False))
+    if args.check:
+        ok, ip, why = _probe_warp(f"127.0.0.1:{port}",
+                                  "https://www.cloudflare.com/cdn-cgi/trace", 10)
+        return emit(args, ok, {"warp_on": ok, "exit_ip": ip,
+                               "listen": f"127.0.0.1:{port}"},
+                    f"socks 127.0.0.1:{port} warp={'on' if ok else 'off'} exit={ip}"
+                    + (f" ({why})" if why else ""), 0 if ok else 1)
+    # 监督模式(前台): sing-box 子进程 + 凭据 mtime 监听 + tier-0 重启请求。
+    # make-before-break: 新凭据先在备用端口起新 feeder 探活, 过了才翻转到
+    # 主端口, 失败保留旧 feeder 不动(出口不中断)。状态写 feeder-<port>.json
+    # 供 rotate 发现 feeder 做 tier-0 会话重启。
+    sb = _singbox_bin()
+    if not sb:
+        return err(args, "找不到 sing-box 二进制, 设 WARP_CORE_SINGBOX_BIN", 2)
+    d = home() / "runtime"; d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    def spawn(creds, listen_port):
+        cfgp = d / f"socks-{listen_port}.json"; logp = d / f"socks-{listen_port}.log"
+        _write_600(cfgp, json.dumps(socks_config(creds, listen_port)))
+        lf = open(logp, "a")
+        return subprocess.Popen([sb, "run", "-c", str(cfgp)],
+                                stdout=lf, stderr=subprocess.STDOUT)
+    def cred_mtime():
+        try: return cred_path().stat().st_mtime
+        except OSError: return 0
+    def write_feeder_state(proc):
+        _write_600(d / f"feeder-{port}.json", json.dumps(
+            {"port": port, "pid": proc.pid, "started_at": int(time.time()),
+             "cred_mtime": cred_mtime()}))
+    def flip(new_c, old_proc):
+        proc2, flipped = _make_before_break(spawn, new_c, old_proc, port)
+        # 备用端口 runtime 配置含私钥, 翻转后删除不累积
+        standby = port + 1 if port < 65535 else port - 1
+        for f in (d / f"socks-{standby}.json", d / f"socks-{standby}.log"):
+            try: f.unlink()
+            except OSError: pass
+        return proc2, flipped
+    proc = spawn(c, port); seen = cred_mtime(); write_feeder_state(proc)
+    seen_nonce = ""
+    print(f"warp socks 出口 127.0.0.1:{port} 已启动(pid={proc.pid}), "
+          "凭据变化(rotate)make-before-break 跟随; Ctrl-C 退出", flush=True)
+    try:
+        while True:
+            time.sleep(2)
+            # tier-0 重启请求
+            try:
+                req = json.loads((d / f"feeder-restart-{port}.json").read_text())
+            except Exception:
+                req = {}
+            if req.get("nonce") and req["nonce"] != seen_nonce:
+                seen_nonce = req["nonce"]
+                print("tier-0 会话重启请求, 重启 feeder 重抽出口", flush=True)
+                proc, _ = flip(c, proc)
+                write_feeder_state(proc)
+                _write_600(d / f"feeder-restart-ack-{port}.json", json.dumps(
+                    {"nonce": seen_nonce, "acked_at": int(time.time()),
+                     "pid": proc.pid}))
+                continue
+            if proc.poll() is not None:
+                print(f"sing-box 子进程退出 rc={proc.returncode}, 5s 后重启", flush=True)
+                time.sleep(5)
+                proc = spawn(load_creds() or c, port); seen = cred_mtime()
+                write_feeder_state(proc)
+                continue
+            m = cred_mtime()
+            if m != seen:
+                seen = m
+                try:
+                    new_c = load_creds()
+                    validate_creds(new_c, "sing-box")
+                except Exception as e:
+                    print(f"新凭据不合法, 保持旧出口: {e}", flush=True)
+                    continue
+                print("凭据已变化(rotate), make-before-break 翻转出口", flush=True)
+                proc, flipped = flip(new_c, proc)
+                if flipped:
+                    c = new_c
+                write_feeder_state(proc)
+    except KeyboardInterrupt:
+        proc.terminate()
+        for f in (d / f"socks-{port}.json", d / f"socks-{port}.log",
+                  d / f"feeder-{port}.json"):
+            try: f.unlink()
+            except OSError: pass
+        return 0
+
+# MCP 工具接口预留: 浏览器 MCP 服务(独立文件夹/独立线)包装以下工具即可,
+# 每个工具对应一条 warp-core CLI --json, 信封 {ok,version,data,message}。
+MCP_TOOLS = [
+    {"name": "warp_status", "cli": "warp-core status --json",
+     "description": "WARP 注册状态/凭据有效性/池与冷却摘要"},
+    {"name": "warp_egress", "cli": "warp-core socks --port 40021 --check --json",
+     "description": "浏览器 SOCKS 出口当前 IP/colo 与 warp 状态"},
+    {"name": "warp_rotate",
+     "cli": "warp-core rotate --probe-socks 127.0.0.1:40021 --json",
+     "description": "换出口 IP: tier-0 会话重启->standby 现货->重注册重抽; "
+                    "不保证新 IP/地区/信誉, 存量连接可能断开; "
+                    "判断成败以 result/ip_changed 为准, 身份是否换看 "
+                    "identity_rotated(=identity_changed), rotated 仅兼容"
+                    "保留不等于 IP 已变",
+     "input_schema": {"type": "object", "properties": {
+         "scope": {"type": "string", "default": "global"},
+         "force": {"type": "boolean", "default": False,
+                   "description": "只绕 rotate 冷却, 永不绕 429/预算/锁"},
+         "require_ip_change": {"type": "boolean", "default": True},
+         "avoid_ips": {"type": "array", "items": {"type": "string"}},
+         "prefer_loc": {"type": "string"}, "prefer_colo": {"type": "string"},
+         "target_ip": {"type": "string"},
+         "max_candidates": {"type": "integer", "default": 3, "maximum": 6},
+         "source": {"type": "string",
+                    "enum": ["pool_first", "pool_only", "fresh_only"],
+                    "default": "pool_first"},
+         "drain_seconds": {"type": "integer", "default": 120},
+         "probe_url": {"type": "string",
+                       "description": "可选目标站探活 URL(审计日志不记完整 URL)"},
+         "expect_ack": {"type": "array", "items": {"type": "string"},
+                        "description": "期望 ack 的内核集合(status=ok 才算过); 给了未给 ack_timeout 默认等30s; 不给不等待并明说 ack_waited=false"},
+         "ack_timeout": {"type": "integer", "default": 0, "maximum": 600},
+         "dry_run": {"type": "boolean", "default": False,
+                     "description": "只返回计划与期望成功率, 不注册不切换"},
+         "idempotency_key": {"type": "string",
+                             "description": "同键重复调用返回首次结果, 不重复注册"},
+         "async": {"type": "boolean", "default": False,
+                   "description": "异步执行返回 operation_id; 调用方超时!=取消"},
+         "timeout": {"type": "integer"}}},
+     "result_enum": RESULTS, "warnings_enum": WARNINGS,
+     "error_codes": ERROR_CODES},
+    {"name": "warp_operation", "cli": "warp-core operation <operation_id> --json",
+     "description": "查询异步 rotate operation 状态(running/done/failed)"},
+    {"name": "warp_pool", "cli": "warp-core pool status|refill|prune --json",
+     "description": "standby 身份池(免费3/Plus1, 无常驻守护, refill 手动/cron)"},
+    {"name": "warp_manifest", "cli": "warp-core manifest --json",
+     "description": "四内核跟随契约: 非密 manifest+generation+ack 读取"},
+    {"name": "warp_health", "cli": "warp-core health --json",
+     "description": "隔离实例真查 WARP 出口健康(含 colo)"},
+]
+def cmd_tools(args):
+    return emit(args, True, {"tools": MCP_TOOLS},
+                "\n".join(t["name"] + ": " + t["cli"] for t in MCP_TOOLS))
+
+
 CAPS = ["register", "import", "license", "status", "health", "egress-ip",
         "gen.outbound", "gen.route", "gen.route.domains", "gen.dns",
         "doctor", "capabilities", "menu",
@@ -933,14 +3120,20 @@ CAPS = ["register", "import", "license", "status", "health", "egress-ip",
         "landing-failover.default-on", "watchdog",
         "ip-preference.default-ipv4", "ip-preference.dual", "ip-preference.ipv4",
         "ip-preference.ipv6",
-        "kernel.sing-box", "kernel.xray", "kernel.mihomo", "kernel.hy2-socks"]
+        "kernel.sing-box", "kernel.xray", "kernel.mihomo", "kernel.hy2-socks",
+        "rotate", "rotate.rate-limit", "rotate.tier0-restart", "rotate.pool-first",
+        "rotate.require-ip-change", "rotate.429-backoff", "rotate.daily-budget",
+        "rotate.expect-ack", "register.gated", "state.flock",
+        "rotate.dry-run", "rotate.idempotency", "rotate.async-operation",
+        "pool.standby", "manifest.generation-ack", "socks.make-before-break",
+        "socks-egress", "browser.proxy", "mcp-tools"]
 
 def cmd_menu(args):
     """真交互菜单: 读 stdin 逐行选择, EOF/0 退出。非交互场景用子命令 --json。"""
     sub = argparse.Namespace(json=False)
     while True:
         print("\nwarp-core 菜单")
-        print(" 1 状态  2 注册  3 健康/出口  4 doctor  5 生成出站片段  6 生成路由片段  0 退出")
+        print(" 1 状态  2 注册  3 健康/出口  4 doctor  5 生成出站片段  6 生成路由片段  7 换IP(rotate)  8 浏览器SOCKS出口参数  0 退出")
         try:
             choice = input("选择: ").strip()
         except EOFError:
@@ -985,6 +3178,21 @@ def cmd_menu(args):
                 kernel=kernel, tag="warp", inbound_tag=inbound, egress="warp",
                 landing_tag="landing", fail_mode="open", socks_port=40001,
                 ip_preference="ipv4", out=str(out)))
+        elif choice == "7":
+            try:
+                if input("换IP=tier-0重启/现货池/重注册重抽(不保证新IP, 旧凭据备份), 输入 yes 继续: ").strip() != "yes":
+                    print("已取消"); continue
+            except EOFError:
+                return 0
+            cmd_rotate(argparse.Namespace(
+                json=False, attempts=3, cooldown=None, attempt_gap=15,
+                probe_port=40098, probe_socks="", skip_old_probe=False,
+                keep_old=False, force=False))
+        elif choice == "8":
+            cmd_socks(argparse.Namespace(json=False, port=40001,
+                                         chromium_args=True,
+                                         print_config=False, check=False))
+            print("先另开终端跑: warp-core socks --port 40001  (监督进程, rotate 自动跟随)")
         else:
             print(f"不认识的选择: {choice}")
 
@@ -998,11 +3206,76 @@ def main(argv=None):
         sp = sub.add_parser(name, **kw)
         sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return sp
-    for name in ("status", "health", "egress-ip", "doctor", "capabilities", "menu"):
+    for name in ("status", "health", "egress-ip", "doctor", "capabilities", "menu", "tools", "manifest"):
         sp = add(name)
         if name in ("health", "egress-ip"):
             sp.add_argument("--socks-port", type=int, default=40099)
-    sp = add("register"); sp.add_argument("--force", action="store_true")
+    sp = add("register"); sp.add_argument("--force", action="store_true",
+                    help="同意覆盖现有凭据(不绕429/预算/冷却/锁)")
+    sp.add_argument("--daily-budget", type=int, default=24)
+    sp.add_argument("--old-delete-grace", type=int, default=86400)
+    sp.add_argument("--keep-old", action="store_true")
+    sp.add_argument("--bypass-cooldown", action="store_true",
+                    help="只绕冷却, 不绕429/预算/锁")
+    sp = add("rotate")
+    sp.add_argument("--attempts", type=int, default=3,
+                    help="候选账号上限(默认3, 硬顶6): 同IP/不健康继续抽, 防429风控")
+    sp.add_argument("--cooldown", type=int, default=None,
+                    help="覆盖分级冷却秒(现注册600/现货120/未变失败1800), --force 可绕")
+    sp.add_argument("--attempt-gap", type=int, default=15, help="候选注册间隔秒")
+    sp.add_argument("--probe-port", type=int, default=40098)
+    sp.add_argument("--probe-socks", default="",
+                    help="现成 socks 出口 host:port(浏览器feeder在跑时经它测旧IP, 防同账号抢会话)")
+    sp.add_argument("--skip-old-probe", action="store_true")
+    sp.add_argument("--keep-old", action="store_true", help="不注销旧账号")
+    sp.add_argument("--force", action="store_true",
+                    help="只绕 rotate 冷却, 永不绕 429/日预算")
+    sp.add_argument("--no-restart", action="store_true", help="跳过 tier-0 会话重启")
+    sp.add_argument("--restart-only", action="store_true", help="只做 tier-0 会话重启")
+    sp.add_argument("--restart-timeout", type=int, default=15)
+    sp.add_argument("--require-ip-change", action=argparse.BooleanOptionalAction,
+                    default=True, help="同 IP 不接受切换(默认开, --no-require-ip-change 可关)")
+    sp.add_argument("--avoid-ips", default="", help="硬过滤 IP 逗号分隔(默认含当前 IP)")
+    sp.add_argument("--prefer-loc", default="", help="软偏好地区, 永不承诺")
+    sp.add_argument("--prefer-colo", default="")
+    sp.add_argument("--prefer-loc-required", action="store_true",
+                    help="地区恒定且非目标时提前报 loc_unreachable")
+    sp.add_argument("--target-ip", default="")
+    sp.add_argument("--probe-url", default=None, help="目标站探活 URL(候选须可达)")
+    sp.add_argument("--source", choices=["pool_first", "pool_only", "fresh_only"],
+                    default="pool_first")
+    sp.add_argument("--scope", default="global")
+    sp.add_argument("--drain-seconds", type=int, default=120)
+    sp.add_argument("--daily-budget", type=int, default=24, help="日注册预算硬上限")
+    sp.add_argument("--old-delete-grace", type=int, default=86400,
+                    help="旧账号延迟注销秒数(回滚窗口, 0=立即注销)")
+    sp.add_argument("--ack-timeout", type=int, default=0)
+    sp.add_argument("--expect-ack", default="",
+                    help="期望 ack 内核逗号分隔(如 sing-box,xray); status=ok 才算过, 未给 ack-timeout 默认等30s; 不给不等待并明说")
+    sp.add_argument("--final-probe-timeout", type=int, default=20,
+                    help="切换后经 feeder 复验最终出口秒数(0=不复验)")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--idempotency-key", default="")
+    sp.add_argument("--async", dest="async_run", action="store_true")
+    sp.add_argument("--operation-id", default="", help=argparse.SUPPRESS)
+    sp.add_argument("--trigger", default="manual", help=argparse.SUPPRESS)
+    sp = add("pool"); sp.add_argument("pool_cmd", choices=["status", "refill", "prune"])
+    sp.add_argument("--target", type=int, default=0)
+    sp.add_argument("--force", action="store_true", help="绕补池间隔(不绕429/预算)")
+    sp.add_argument("--daily-budget", type=int, default=24)
+    sp.add_argument("--probe-port", type=int, default=40098)
+    sp.add_argument("--probe-url", default=None)
+    sp.add_argument("--keep-remote", action="store_true", help="prune 不注销云端")
+    sp = add("operation"); sp.add_argument("operation_id")
+    sp = add("ack"); sp.add_argument("--kernel", required=True)
+    sp.add_argument("--generation", type=int, required=True)
+    sp.add_argument("--status", default="ok")
+    sp = add("socks")
+    sp.add_argument("--port", type=int, default=40001)
+    sp.add_argument("--print-config", action="store_true")
+    sp.add_argument("--check", action="store_true", help="经该 socks 出口查 warp/exit")
+    sp.add_argument("--chromium-args", action="store_true",
+                    help="只输出 Chromium --proxy-server 参数")
     sp = add("import"); sp.add_argument("--account-file", required=True)
     sp.add_argument("--private-key-file", required=True)
     sp = add("license"); sp.add_argument("--license-file")
@@ -1057,6 +3330,13 @@ def main(argv=None):
             return emit(args, True, {"capabilities": CAPS, "version": VERSION},
                         "\n".join(CAPS))
         if args.cmd == "register": return cmd_register(args)
+        if args.cmd == "rotate": return cmd_rotate(args)
+        if args.cmd == "pool": return cmd_pool(args)
+        if args.cmd == "operation": return cmd_operation(args)
+        if args.cmd == "manifest": return cmd_manifest(args)
+        if args.cmd == "ack": return cmd_ack(args)
+        if args.cmd == "socks": return cmd_socks(args)
+        if args.cmd == "tools": return cmd_tools(args)
         if args.cmd == "import": return cmd_import(args)
         if args.cmd == "license": return cmd_license(args)
         if args.cmd == "status": return cmd_status(args)
