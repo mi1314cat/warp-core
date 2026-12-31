@@ -1,0 +1,10 @@
+# 凭据与运行时状态永不入仓
+state/
+runtime/
+credentials*.json
+.warp-core-install
+menu-*.json
+__pycache__/
+*.pyc
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*

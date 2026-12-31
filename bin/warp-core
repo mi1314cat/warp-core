@@ -1,0 +1,1075 @@
+#!/usr/bin/env python3
+"""warp-core: 独立 WARP 落地模块。其他项目只调用本 CLI，不改其他项目配置。
+红线: 只生成内核内出站/endpoint 片段与路由/DNS 规则片段; 不改系统路由/iptables/DNS,
+不碰入站。凭据存 $WARP_CORE_HOME/state/credentials.json (600), 永不回显私钥/token。
+片段纯净原则: fragment 内只放内核配置字段, 说明/合并要求放信封 data.notes/requires,
+消费者整段合并 fragment 不会被未知字段卡住。
+"""
+import argparse, base64, json, os, re, shutil, socket, subprocess, sys, time
+import urllib.request, urllib.error
+from pathlib import Path
+
+VERSION = "0.3.2"
+CF_API = "https://api.cloudflareclient.com/v0a2158/reg"
+CF_VER = "a-6.10-2158"
+CF_PEER = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+CF_ENDPOINT = "engage.cloudflareclient.com:2408"
+KERNELS = ["sing-box", "xray", "mihomo", "hy2"]
+
+class CredError(Exception):
+    pass
+
+def home():
+    return Path(os.environ.get("WARP_CORE_HOME", "/root/catmi/warp-core"))
+
+def cred_path():
+    return home() / "state" / "credentials.json"
+
+def load_creds():
+    p = cred_path()
+    if not p.is_file():
+        return None
+    try:
+        c = json.loads(p.read_text())
+    except Exception as e:
+        raise CredError(f"凭据文件损坏({p}): {e}; 未自动覆盖, 先备份再 register --force")
+    if not isinstance(c, dict):
+        raise CredError(f"凭据文件格式错误({p}): 不是 JSON 对象")
+    return c
+
+def _write_600(path, text):
+    # 父目录须已存在: 不自动建目录, 避免路径打错被静默掩盖
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+def save_creds(c):
+    p = cred_path(); p.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(p.parent, 0o700)
+    _write_600(p, json.dumps(c, indent=2))
+
+def validate_creds(c, kernel=None, ip_preference="ipv4"):
+    """生成片段前校验, 缺字段直接报错, 绝不生成 ip:/32 这类假成功片段。"""
+    if not c:
+        raise CredError("无凭据, 先 register/import")
+    errs = []
+    for k in ("private_key", "peer_public_key", "endpoint"):
+        if not c.get(k):
+            errs.append(f"缺 {k}")
+    for k in ("private_key", "peer_public_key"):
+        v = c.get(k) or ""
+        try:
+            if v and len(base64.b64decode(v, validate=True)) != 32:
+                errs.append(f"{k} 不是 32 字节 base64")
+        except Exception:
+            errs.append(f"{k} 不是合法 base64")
+    r = c.get("reserved")
+    if not (isinstance(r, list) and len(r) == 3
+            and all(isinstance(x, int) and 0 <= x <= 255 for x in r)):
+        errs.append("reserved 必须是 3 个 0-255 整数")
+    v4 = (c.get("address_v4") or "").split("/")[0]
+    v6 = (c.get("address_v6") or "").split("/")[0]
+    if not v4 and not v6:
+        errs.append("address_v4/address_v6 至少要有一个")
+    if ip_preference == "ipv4" and not v4:
+        errs.append("--ip-preference ipv4 但凭据无 address_v4")
+    if ip_preference == "ipv6" and not v6:
+        errs.append("--ip-preference ipv6 但凭据无 address_v6")
+    if kernel == "mihomo" and not v4:
+        errs.append("mihomo wireguard 代理必须有 address_v4 (ip 字段必填)")
+    ep = c.get("endpoint") or ""
+    if ep and ":" not in ep:
+        errs.append("endpoint 必须是 host:port")
+    if errs:
+        raise CredError("凭据不完整: " + "; ".join(errs))
+
+def emit(args, ok, data, msg="", code=0):
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": ok, "version": VERSION, "data": data,
+                          "message": msg}, ensure_ascii=False))
+    else:
+        print(msg or json.dumps(data, ensure_ascii=False, indent=2))
+    return code
+
+def err(args, msg, code=2):
+    return emit(args, False, {"error": msg}, msg, code)
+
+def gen_keypair():
+    # 优先 wg 工具, 否则纯 Python X25519 (RFC 7748)
+    try:
+        priv = subprocess.run(["wg", "genkey"], capture_output=True, text=True, timeout=10)
+        if priv.returncode == 0 and priv.stdout.strip():
+            pub = subprocess.run(["wg", "pubkey"], input=priv.stdout,
+                                 capture_output=True, text=True, timeout=10)
+            if pub.returncode == 0 and pub.stdout.strip():
+                return priv.stdout.strip(), pub.stdout.strip()
+    except Exception:
+        pass
+    p = 2**255 - 19
+    b = bytearray(os.urandom(32)); b[0] &= 248; b[31] &= 127; b[31] |= 64
+    k = int.from_bytes(b, "little")
+    x1, x2, z2, x3, z3, swap = 9, 1, 0, 9, 1, 0
+    for t in range(254, -1, -1):
+        bit = (k >> t) & 1; swap ^= bit
+        if swap: x2, x3 = x3, x2; z2, z3 = z3, z2
+        swap = bit
+        A = (x2 + z2) % p; AA = A * A % p; B = (x2 - z2) % p; BB = B * B % p
+        E = (AA - BB) % p; C = (x3 + z3) % p; D = (x3 - z3) % p
+        DA = D * A % p; CB = C * B % p
+        x3 = (DA + CB) ** 2 % p; z3 = x1 * (DA - CB) ** 2 % p
+        x2 = AA * BB % p; z2 = E * (AA + 121665 * E) % p
+    if swap: x2, x3 = x3, x2; z2, z3 = z3, z2
+    pub = (x2 * pow(z2, p - 2, p)) % p
+    return (base64.b64encode(bytes(b)).decode(),
+            base64.b64encode(pub.to_bytes(32, "little")).decode())
+
+def cf_request(method, url, body=None, token=None):
+    req = urllib.request.Request(url, method=method)
+    req.add_header("User-Agent", "okhttp/3.12.1")
+    req.add_header("CF-Client-Version", CF_VER)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, data=data, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+def parse_account(resp, priv):
+    cfg = resp["config"]
+    addrs = cfg["interface"]["addresses"]
+    return {
+        "private_key": priv,
+        "address_v4": (addrs.get("v4") or "").split("/")[0],
+        "address_v6": (addrs.get("v6") or "").split("/")[0],
+        "reserved": list(base64.b64decode(cfg["client_id"])),
+        "peer_public_key": cfg["peers"][0].get("public_key", CF_PEER),
+        "endpoint": CF_ENDPOINT,
+        "account_id": resp.get("id", ""),
+        "token": resp.get("token", ""),
+        "license": (resp.get("account") or {}).get("license", ""),
+        "account_type": (resp.get("account") or {}).get("account_type", "free"),
+    }
+
+def public_view(c):
+    return {k: c.get(k) for k in ("address_v4", "address_v6", "reserved",
+            "peer_public_key", "endpoint", "account_type")}
+
+def cmd_register(args):
+    if load_creds() and not args.force:
+        return err(args, "已有凭据, 重新注册加 --force", 3)
+    priv, pub = gen_keypair()
+    resp = None; last_err = None
+    for attempt in range(2):  # 网络抖动自动重试一次, 响应校验失败不重试
+        try:
+            resp = cf_request("POST", CF_API, {
+                "key": pub, "install_id": "", "fcm_token": "",
+                "tos": "2022-07-11T23:11:33.966Z", "model": "PC",
+                "locale": "en_US"})
+            break
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(1)
+    if resp is None:
+        return err(args, f"注册失败(已重试1次, 未落盘): {last_err}; "
+                         "检查网络后重跑 register", 1)
+    try:
+        if "config" not in resp:
+            return err(args, "注册响应无 config, 未落盘", 1)
+        c = parse_account(resp, priv)
+        validate_creds(c)
+    except CredError as e:
+        return err(args, f"注册响应校验失败, 未落盘: {e}", 1)
+    except Exception as e:
+        return err(args, f"注册失败, 未落盘: {e}", 1)
+    save_creds(c)
+    return emit(args, True, public_view(c), "WARP 注册成功, 凭据已保存(600)")
+
+def cmd_import(args):
+    # 从 wgcf/catmi account.json + 私钥文件导入; 私钥只读文件不走 argv
+    try:
+        resp = json.loads(Path(args.account_file).read_text())
+        priv = Path(args.private_key_file).read_text().strip()
+        c = parse_account(resp, priv)
+        validate_creds(c)
+    except Exception as e:
+        return err(args, f"导入失败, 未落盘: {e}", 2)
+    save_creds(c)
+    return emit(args, True, public_view(c), "导入成功")
+
+def cmd_license(args):
+    c = load_creds()
+    if not c:
+        return err(args, "无凭据, 先 register", 3)
+    if not c.get("account_id") or not c.get("token"):
+        return err(args, "凭据缺 account_id/token, 无法绑定 license", 3)
+    try:
+        key = Path(args.license_file).read_text().strip() if args.license_file \
+            else os.environ.get("WARP_LICENSE", "")
+    except OSError as e:
+        return err(args, f"license 文件读不了: {e}", 2)
+    if not key:
+        return err(args, "license 只从 --license-file 或 WARP_LICENSE 环境变量读", 2)
+    try:
+        resp = cf_request("PUT", f"{CF_API}/{c['account_id']}/account",
+                          {"license": key}, token=c["token"])
+    except Exception as e:
+        return err(args, f"license 绑定失败: {e}", 1)
+    c["license"] = key
+    c["account_type"] = (resp.get("account") or {}).get("account_type", c["account_type"])
+    save_creds(c)
+    return emit(args, True, public_view(c), "license 已绑定")
+
+def cmd_status(args):
+    c = load_creds()
+    data = {"registered": bool(c), "version": VERSION, "home": str(home())}
+    if c:
+        data.update(public_view(c))
+        try:
+            validate_creds(c); data["credentials_valid"] = True
+        except CredError as e:
+            data["credentials_valid"] = False; data["credentials_error"] = str(e)
+    return emit(args, True, data, "已注册" if c else "未注册")
+
+def _addrs(c, ip_preference):
+    v4 = (c.get("address_v4") or "").split("/")[0]
+    v6 = (c.get("address_v6") or "").split("/")[0]
+    out = []
+    if v4 and ip_preference in ("dual", "ipv4"):
+        out.append(v4 + "/32")
+    if v6 and ip_preference in ("dual", "ipv6"):
+        out.append(v6 + "/128")
+    return out
+
+def outbound_fragment(kernel, c, tag="warp", socks_port=40001, ip_preference="ipv4"):
+    """返回 (fragment, notes, requires)。ip_preference 默认 ipv4(默认策略:
+    启用 WARP 时出站只有 WARP IPv4, 不暴露服务器 IPv6); ipv4/ipv6 为严格单族
+    (只给该族隧道地址+allowed 只含该族, mihomo ip-version 严格值且不写另一族地址),
+    dual 保留可配置但非默认。"""
+    validate_creds(c, kernel, ip_preference)
+    host, port = c["endpoint"].rsplit(":", 1)
+    addrs = _addrs(c, ip_preference)
+    notes, requires = [], []
+    if kernel == "sing-box":
+        if ip_preference != "dual":
+            notes.append(f"sing-box {ip_preference}: endpoint 只含该族地址, 另一族目的地不可达(严格单族)")
+        return ({"endpoints": [{"type": "wireguard", "tag": tag, "mtu": 1280,
+                "address": addrs, "private_key": c["private_key"],
+                "peers": [{"address": host, "port": int(port),
+                           "public_key": c["peer_public_key"],
+                           "allowed_ips": (["0.0.0.0/0"] if ip_preference == "ipv4"
+                                           else ["::/0"] if ip_preference == "ipv6"
+                                           else ["0.0.0.0/0", "::/0"]),
+                           "reserved": c["reserved"],
+                           "persistent_keepalive_interval": 25}]}]},
+                notes, requires)
+    if kernel == "xray":
+        if ip_preference != "dual":
+            notes.append(f"xray {ip_preference}: wireguard address 只含该族地址, 另一族目的地不可达(严格单族)")
+        return ({"protocol": "wireguard", "tag": tag, "settings": {
+                "secretKey": c["private_key"], "address": addrs,
+                "peers": [{"publicKey": c["peer_public_key"],
+                           "endpoint": c["endpoint"],
+                           "allowedIPs": (["0.0.0.0/0"] if ip_preference == "ipv4"
+                                          else ["::/0"] if ip_preference == "ipv6"
+                                          else ["0.0.0.0/0", "::/0"])}],
+                "mtu": 1280, "reserved": c["reserved"], "noKernelTun": True}},
+                notes, requires)
+    if kernel == "mihomo":
+        v4 = c["address_v4"].split("/")[0]
+        v6 = (c.get("address_v6") or "").split("/")[0]
+        lines = ["proxies:", f"  - name: {tag}", "    type: wireguard",
+                 f"    server: {host}", f"    port: {port}",
+                 f"    ip: {v4}/32"]
+        if v6 and ip_preference in ("dual", "ipv6"):
+            lines.append(f"    ipv6: {v6}/128")
+        ipver = {"dual": "dual", "ipv4": "ipv4", "ipv6": "ipv6"}[ip_preference]
+        lines += [f"    private-key: \"{c['private_key']}\"",
+                  f"    public-key: \"{c['peer_public_key']}\"",
+                  f"    reserved: {c['reserved']}", "    udp: true",
+                  "    mtu: 1280", "    remote-dns-resolve: true",
+                  f"    ip-version: {ipver}"]
+        notes.append(f"mihomo ip-version={ipver} 严格单族" if ip_preference != "dual" else "mihomo dual 双栈")
+        return "\n".join(lines) + "\n", notes, requires
+    if kernel == "hy2":
+        if not (1 <= socks_port <= 65535):
+            raise CredError(f"--socks-port 不合法: {socks_port}")
+        if ip_preference != "dual":
+            notes.append("hy2 本身无双栈偏好: 出口族由回环 SOCKS feeder 的 sing-box "
+                         f"endpoint 决定, 在 feeder 上用 gen outbound --kernel sing-box "
+                         f"--ip-preference {ip_preference}")
+        notes.append("需先用 sing-box 片段起回环 socks 入站喂 warp endpoint; "
+                     "outbounds 为命名列表, 首项默认")
+        requires.append(f"sing-box feeder socks 127.0.0.1:{socks_port} -> warp endpoint")
+        return ({"outbounds": [{"name": tag, "type": "socks5", "socks5": {
+                "addr": f"127.0.0.1:{socks_port}"}}]}, notes, requires)
+    raise ValueError(kernel)
+
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
+
+def normalize_domains(raw_list):
+    """统一域名名单规范化: 去 scheme/路径/端口/通配, 小写, 去重保序, 拒绝 IP/非法。"""
+    out = []
+    for raw in raw_list or []:
+        for item in str(raw).replace(chr(10), ",").split(","):
+            d = item.strip().lower()
+            if not d or d.startswith("#"):
+                continue
+            d = re.sub(r"^[a-z][a-z0-9+.-]*://", "", d)
+            d = d.split("/")[0].split(":")[0].lstrip("*.").rstrip(".")
+            if not _DOMAIN_RE.match(d):
+                raise CredError(f"域名不合法: {item!r} (要 example.com 形式, 不要 IP/通配)")
+            if d not in out:
+                out.append(d)
+    return out
+
+def route_fragment(kernel, inbound_tag, egress, fail_mode="open",
+                   landing_tag="landing", warp_tag="warp", domains=(),
+                   landing_first=False, domain_format="suffix",
+                   ip_preference="ipv4", landing_failover=True):
+    """规则顺序即优先级: 落地链 > 域名 WARP > 节点标记 > 直连。
+    fail_mode 默认 open(默认策略: WARP 坏了自动回原 IPv4, 恢复切回):
+      xray balancer / mihomo fallback 原生健康优先组;
+      sing-box selector + warp-core watchdog(真查 trace warp=on 后经 Clash API 切换);
+      hy2 靠 feeder sing-box 的 selector+watchdog。closed 保留可配置(坏时不通不泄漏)。
+    landing_failover 默认开: 落地坏自动切 WARP(xray balancer/mihomo fallback);
+      sing-box/hy2 无可靠优先级机制, 明确报错不假成功(--no-landing-failover 可关)。
+    ip_preference 默认 ipv4: WARP 路由流量只走 WARP IPv4; IPv6 目标加 reject/blackhole
+      护栏(域名命中与标记入站分别 scoped), 回退状态同样不得走服务器原 IPv6。
+      未标记普通流量不受护栏影响。"""
+    domains = normalize_domains(domains)
+    fb = f"{warp_tag}-fallback"
+    lfb = f"{landing_tag}-fallback"
+    direct_v4 = f"{warp_tag}-direct-v4"
+    block_tag = f"{warp_tag}-block"
+    # xray balancer selector 是前缀匹配: 辅助出站不得以 warp_tag 为前缀,
+    # 否则 direct/block 被选进候选且直连最快, 永远绕过 WARP (RN 实测)
+    xray_direct_v4 = "wc-direct-v4"
+    xray_block = "wc-block-v6"
+    notes = ["规则顺序: 落地链 > 域名 WARP > 节点标记 > 直连, 先匹配先赢; "
+             "同域名改目标要替换旧规则不要追加(追加的永远匹配不到)"]
+    requires = []
+    warp_involved = egress == "warp" or bool(domains)
+    landing_involved = landing_first or egress == "landing"
+    if landing_involved and landing_failover and kernel in ("sing-box", "hy2"):
+        raise CredError(
+            f"{kernel} 无可靠落地优先级回退机制(urltest 选最快不是优先级回退); "
+            "用 --no-landing-failover 关掉落地自动切 WARP, 或在 xray/mihomo 层做链式回退")
+    if domain_format == "rule-set" and kernel != "sing-box":
+        raise CredError("--domain-format rule-set 只适用于 sing-box")
+    direct_t = {"sing-box": "direct", "xray": "direct",
+                "mihomo": "DIRECT", "hy2": "direct"}[kernel]
+    warp_target = fb if fail_mode == "open" else warp_tag
+    if egress == "direct":
+        target = direct_t
+    elif egress == "landing":
+        target = lfb if landing_failover else landing_tag
+    else:
+        target = warp_target
+    domain_target = warp_target
+    landing_target = lfb if landing_failover else landing_tag
+    if warp_involved:
+        requires.append(f"warp 出站/endpoint {warp_tag} (gen outbound, 默认 ipv4 严格单族)")
+    if landing_involved:
+        requires.append(f"已存在的落地出站 {landing_tag}")
+    if landing_first:
+        notes.append("landing_first: 同入站全部流量先走落地, 域名/标记规则被遮蔽")
+    if domains:
+        notes.append(f"域名名单 {len(domains)} 条 -> {domain_target} "
+                     f"(fail-{fail_mode}); 目的地为 IP 时靠 sniffing/sniffer 还原域名, "
+                     "客户端直接发域名(socks5h/代理域名)则无需嗅探")
+    if fail_mode == "open" and warp_involved:
+        notes.append("fail-open: WARP 健康必走 WARP, 坏了自动回服务器原 IPv4, 恢复切回; "
+                     "回退只回 IPv4, IPv6 目标护栏 reject 不暴露服务器 IPv6")
+    v6_guard = ip_preference == "ipv4"
+    if kernel == "sing-box":
+        requires.append("direct 出站 (消费者配置中须存在)")
+        rules = []
+        frag = {}
+        if warp_involved and fail_mode == "open":
+            frag["outbounds"] = [
+                {"type": "selector", "tag": fb,
+                 "outbounds": [warp_tag, direct_v4], "default": warp_tag},
+                {"type": "direct", "tag": direct_v4,
+                 "domain_resolver": {"server": "local",
+                                     "strategy": "ipv4_only"}}]
+            requires += ["experimental.clash_api external_controller (watchdog 切换 selector)",
+                         "独立 probe socks 入站直连 warp endpoint (watchdog 真查出口)",
+                         "运行 warp-core watchdog 子命令 (健康判定/防抖/日志)"]
+            notes.append("sing-box fail-open 不是 urltest: selector 默认 warp, watchdog "
+                         "经 probe 入站查 trace warp=on+IPv4, 连续失败切 direct-v4, "
+                         "连续恢复切回 warp")
+        if landing_first:
+            rules.append({"inbound": [inbound_tag], "outbound": landing_target})
+        route = {"rules": rules}
+        if domains:
+            if v6_guard:
+                guard = {"ip_version": 6, "action": "reject"}
+                if domain_format == "rule-set":
+                    guard["rule_set"] = ["warp-domains"]
+                else:
+                    guard["domain_suffix"] = domains
+                rules.append(guard)
+            if domain_format == "rule-set":
+                route["rule_set"] = [{"type": "inline", "tag": "warp-domains",
+                                      "rules": [{"domain_suffix": domains}]}]
+                rules.append({"rule_set": ["warp-domains"],
+                              "outbound": domain_target})
+                notes.append("inline rule-set 需 sing-box >=1.11; 合并 route.rule_set 与 rules 两处")
+            else:
+                rules.append({"domain_suffix": domains, "outbound": domain_target})
+            requires.append("入站前 route 规则含 {action: sniff} 或客户端发域名")
+        if v6_guard and egress == "warp":
+            rules.append({"inbound": [inbound_tag], "ip_version": 6,
+                          "action": "reject"})
+        rules.append({"inbound": [inbound_tag], "outbound": target})
+        frag["route"] = route
+        return (frag,
+                notes + ["fragment 不带 route.final, 兜底由消费者决定"], requires)
+    if kernel == "xray":
+        rules = []
+        balancers = []
+        subjects = []
+        outbounds = []
+        if v6_guard and (warp_involved or (landing_involved and landing_failover)):
+            outbounds.append({"protocol": "blackhole", "tag": xray_block})
+            requires.append(f"合并 outbounds 中的 {xray_block} (IPv6 护栏)")
+        if landing_involved and landing_failover:
+            balancers.append({"tag": lfb, "selector": [landing_tag],
+                              # fallbackTag 不能指向另一 balancer (RN 实测 non existing outTag)
+                              "fallbackTag": warp_tag,
+                              "strategy": {"type": "leastPing"}})
+            subjects.append(landing_tag)
+            requires.append("合并 routing.balancers 与 observatory; selector 为前缀匹配, "
+                            f"落地 tag {landing_tag} 不得是其他出站 tag 的前缀")
+            notes.append("落地 failover: observatory 探活落地, 不健康 balancer 无候选 "
+                         f"-> fallback {warp_tag} 出站; 健康必走落地; 落地与 warp 同坏则不通")
+        if warp_involved and fail_mode == "open":
+            outbounds.append({"protocol": "freedom", "tag": xray_direct_v4,
+                              "streamSettings": {"sockopt":
+                                                 {"domainStrategy": "UseIPv4"}}})
+            balancers.append({"tag": fb, "selector": [warp_tag],
+                              "fallbackTag": xray_direct_v4,
+                              "strategy": {"type": "leastPing"}})
+            subjects.append(warp_tag)
+            requires.append("合并 routing.balancers/observatory/outbounds, 只抄 rules 不够")
+            notes.append("xray fail-open: observatory 经 warp 探活, 不健康 -> "
+                         f"{xray_direct_v4}(UseIPv4 只回原 IPv4); 健康必走 warp")
+        def rule(**kw):
+            r = {"type": "field"}
+            r.update(kw)
+            return r
+        if landing_first:
+            if v6_guard and landing_failover:
+                rules.append(rule(inboundTag=[inbound_tag], ip=["::/0"],
+                                  outboundTag=xray_block))
+            r = rule(inboundTag=[inbound_tag])
+            r["balancerTag" if landing_failover else "outboundTag"] = landing_target
+            rules.append(r)
+        if domains:
+            if v6_guard:
+                rules.append(rule(domain=[f"domain:{d}" for d in domains],
+                                  ip=["::/0"], outboundTag=xray_block))
+            r = rule(domain=[f"domain:{d}" for d in domains])
+            r["balancerTag" if fail_mode == "open" else "outboundTag"] = domain_target
+            rules.append(r)
+            requires.append("入站 sniffing.enabled=true destOverride http/tls/quic, "
+                            "或客户端发域名")
+        if v6_guard and egress == "warp":
+            rules.append(rule(inboundTag=[inbound_tag], ip=["::/0"],
+                              outboundTag=xray_block))
+        node_rule = rule(inboundTag=[inbound_tag])
+        if (egress == "warp" and fail_mode == "open") or \
+                (egress == "landing" and landing_failover):
+            node_rule["balancerTag"] = target
+        else:
+            node_rule["outboundTag"] = target
+        rules.append(node_rule)
+        if ip_preference == "ipv4" and warp_involved:
+            dns_rule = rule(inboundTag=["warp-dns"])
+            # fail-open 时 DNS 查询也走 balancer: warp 坏时经 direct-v4 解析,
+            # 否则解析失败回落系统 AAAA, fallback 流量暴露服务器 IPv6 (RN 实测)
+            if fail_mode == "open":
+                dns_rule["balancerTag"] = fb
+            else:
+                dns_rule["outboundTag"] = warp_tag
+            rules.insert(0, dns_rule)
+            requires.append("合并 dns (queryStrategy=UseIPv4): 无此项 xray 代解析走 AAAA, "
+                            "v4-only WG 隧道黑洞 (RN 实测)")
+            notes.append("xray ipv4 必须 dns.queryStrategy=UseIPv4 + warp-dns 经 warp 解析")
+        routing = {"rules": rules}
+        if balancers:
+            routing["balancers"] = balancers
+        frag = {"routing": routing}
+        if ip_preference == "ipv4" and warp_involved:
+            frag["dns"] = {"servers": [
+                {"address": "localhost",
+                 "domains": ["engage.cloudflareclient.com"], "skipFallback": True},
+                {"address": "https://1.1.1.1/dns-query", "tag": "warp-dns"}],
+                "queryStrategy": "UseIPv4"}
+        if outbounds:
+            frag["outbounds"] = outbounds
+        if subjects:
+            frag["observatory"] = {
+                "subjectSelector": subjects,
+                "pingConfig": {"destination": "https://www.gstatic.com/generate_204",
+                               "interval": "10s", "sampling": 2, "timeout": "3s"}}
+        return frag, notes, requires
+    if kernel == "mihomo":
+        groups = []
+        if landing_involved and landing_failover:
+            groups.append((lfb, [landing_tag, warp_target]))
+            notes.append("落地 failover: fallback 组落地优先, 坏了自动切 "
+                         f"{warp_target}, 恢复切回")
+        if warp_involved and fail_mode == "open":
+            groups.append((fb, [warp_tag, "DIRECT"]))
+            notes.append("mihomo fallback 按顺序优先: warp 健康必走 warp, 挂了才 DIRECT; "
+                         "DIRECT 回退靠 IPv6 护栏+dns ipv6:false 只回原 IPv4")
+        group = ""
+        if groups:
+            group = "proxy-groups:" + chr(10)
+            for name, proxies in groups:
+                group += (f"  - name: {name}" + chr(10)
+                          + "    type: fallback" + chr(10)
+                          + f"    proxies: [{', '.join(proxies)}]" + chr(10)
+                          + "    url: http://1.1.1.1/cdn-cgi/trace" + chr(10)
+                          + "    interval: 15" + chr(10)
+                          + "    lazy: false" + chr(10))
+            requires.append("合并 proxy-groups, 只抄规则行不够")
+        lines = []
+        if landing_first:
+            if v6_guard and landing_failover:
+                lines.append(f"  - AND,((IN-NAME,{inbound_tag}),(IP-CIDR6,::/0,no-resolve)),REJECT")
+            lines.append(f"  - IN-NAME,{inbound_tag},{landing_target}")
+        for d in domains:
+            if v6_guard:
+                lines.append(f"  - AND,((DOMAIN-SUFFIX,{d}),(IP-CIDR6,::/0,no-resolve)),REJECT")
+            lines.append(f"  - DOMAIN-SUFFIX,{d},{domain_target}")
+        if v6_guard and egress == "warp":
+            lines.append(f"  - AND,((IN-NAME,{inbound_tag}),(IP-CIDR6,::/0,no-resolve)),REJECT")
+        lines.append(f"  - IN-NAME,{inbound_tag},{target}")
+        if domains:
+            requires.append("目的地为 IP 时需 sniffer.enable=true 还原域名")
+        if v6_guard and warp_involved:
+            requires.append("dns.ipv6=false (gen dns 默认) 防回退 DIRECT 解析 AAAA 走原 IPv6")
+        return (group + "rules:" + chr(10) + chr(10).join(lines) + chr(10)
+                + "  # MATCH,DIRECT 兜底写在本段之后" + chr(10),
+                notes, requires)
+    if kernel == "hy2":
+        notes.append("HY2 单实例 outbounds 首项即标记; 多节点靠独立 unit/端口, "
+                     "无 inbound tag 概念; acl 会覆盖消费者原 acl, 合并前先备份")
+        if fail_mode == "open" and warp_involved:
+            notes.append("hy2 fail-open 在 feeder sing-box 实现: feeder route 目标 selector"
+                         f"[{warp_tag}, direct-v4] + watchdog 真查出口切换; ACL 目标仍 {warp_tag}")
+            requires += ["feeder sing-box selector+clash_api+probe 入站",
+                         "运行 warp-core watchdog 子命令"]
+        if v6_guard and warp_involved:
+            requires.append("feeder route 首规则 ip_version=6 reject (IPv6 目标不回落原 IPv6)")
+        if landing_involved:
+            requires.append(f"hy2 outbounds 中名为 {landing_tag} 的落地出站")
+        # ACL 目标恒为 feeder 出站名 warp_tag: fail-open selector 在 feeder 内部
+        acl = []
+        if landing_first:
+            acl.append(f"{landing_target}(all)")
+        acl += [f"{warp_tag}(suffix:{d})" for d in domains]
+        acl.append(f"{warp_tag if egress == 'warp' else target}(all)")
+        if domains:
+            requires.append("feeder 保留 DOMAIN 地址类型(socks5h 发域名), "
+                            "否则 HY2 只看到 IP, suffix 规则不命中")
+        return {"acl": {"inline": acl}}, notes, requires
+    raise ValueError(kernel)
+
+def dns_fragment(kernel, inbound_tag, warp_tag="warp", ip_preference="ipv4"):
+    """标记节点的域名解析走 WARP, 防 DNS 泄漏到本机解析器。
+    客户端自带 DNS 流量(udp/53)由 route 规则按入站走 warp, 本片段管内核代解析。"""
+    notes, requires = [], [f"warp 出站/endpoint {warp_tag} (gen outbound)"]
+    if kernel == "sing-box":
+        notes.append("dns 规则按入站选 warp-dns(DoH, detour warp); 不设 dns.final, "
+                     "未标记入站解析不受影响; engage.cloudflareclient.com 必须走 local, "
+                     "否则 WG peer 解析经 warp 死锁(实测)")
+        notes.append("route.default_domain_resolver=local 是 sing-box 1.14 硬要求"
+                     "(有 dns 无此项拒绝启动, 实测); 消费者已有此项则保留原值")
+        strat = {"ipv4": "ipv4_only", "ipv6": "ipv6_only"}.get(ip_preference)
+        dns = {"servers": [{"type": "https", "tag": "warp-dns",
+                                      "server": "1.1.1.1", "detour": warp_tag},
+                                     {"type": "local", "tag": "local"}],
+                         "rules": [{"domain": ["engage.cloudflareclient.com"],
+                                    "server": "local"},
+                                   {"inbound": [inbound_tag],
+                                    "server": "warp-dns"}]}
+        if strat:
+            dns["strategy"] = strat
+            notes.append(f"dns.strategy={strat}: 代解析只回该族地址, 防 AAAA 触发原 IPv6")
+        return ({"dns": dns,
+                 "route": {"default_domain_resolver": "local"}},
+                notes, requires)
+    if kernel == "xray":
+        qs = {"dual": "UseIP", "ipv4": "UseIPv4", "ipv6": "UseIPv6"}[ip_preference]
+        notes.append("xray dns server tag=warp-dns, 其查询以 inboundTag=warp-dns "
+                     "进路由, 规则指向 warp; 合并 dns 与 routing.rules 两处; "
+                     "engage.cloudflareclient.com 走 localhost 直连解析防死锁")
+        return ({"dns": {"servers": [{"address": "localhost",
+                                      "domains": ["engage.cloudflareclient.com"],
+                                      "skipFallback": True},
+                                     {"address": "https://1.1.1.1/dns-query",
+                                      "tag": "warp-dns"}],
+                         "queryStrategy": qs},
+                 "routing": {"rules": [{"type": "field",
+                                        "inboundTag": ["warp-dns"],
+                                        "outboundTag": warp_tag}]}},
+                notes, requires)
+    if kernel == "mihomo":
+        notes.append("mihomo 无按入站 DNS: fake-ip 保留域名给代理远端解析"
+                     "(wireguard remote-dns-resolve), nameserver 直连只做 fake 映射; "
+                     "nameserver #warp 在 warp 坏时解析先死、fail-open 切不过去 (RN 实测), "
+                     "故不用; 合并会影响未标记流量解析路径(出口仍按 rules)")
+        notes.append("proxy-server-nameserver 直连解析 engage.cloudflareclient.com 防死锁")
+        v6line = "  ipv6: false\n" if ip_preference == "ipv4" else ""
+        return (f"dns:\n  enable: true\n{v6line}"
+                "  enhanced-mode: fake-ip\n"
+                "  fake-ip-range: 198.18.0.1/16\n"
+                "  nameserver:\n"
+                "    - https://1.1.1.1/dns-query\n"
+                "  proxy-server-nameserver:\n"
+                "    - https://1.1.1.1/dns-query\n",
+                notes, requires)
+    if kernel == "hy2":
+        raise CredError("hy2 无 DNS 配置项: 域名经回环 SOCKS feeder 交 sing-box 解析, "
+                        "在 feeder 上用 gen dns --kernel sing-box")
+    raise ValueError(kernel)
+
+def cmd_gen(args):
+    c = load_creds()
+    if not c:
+        return err(args, "无凭据, 先 register/import", 3)
+    try:
+        if args.kind == "outbound":
+            frag, notes, requires = outbound_fragment(
+                args.kernel, c, args.tag, args.socks_port, args.ip_preference)
+        elif args.kind == "route":
+            domains = list(getattr(args, "domains", None) or [])
+            if getattr(args, "domains_file", None):
+                domains.append(Path(args.domains_file).read_text())
+            frag, notes, requires = route_fragment(
+                args.kernel, args.inbound_tag, args.egress, args.fail_mode,
+                args.landing_tag, args.tag, domains=domains,
+                landing_first=getattr(args, "landing_first", False),
+                domain_format=getattr(args, "domain_format", "suffix"),
+                ip_preference=args.ip_preference,
+                landing_failover=getattr(args, "landing_failover", True))
+        else:
+            frag, notes, requires = dns_fragment(
+                args.kernel, args.inbound_tag, args.tag, args.ip_preference)
+    except CredError as e:
+        return err(args, str(e), 2)
+    if args.out:
+        try:
+            _write_600(args.out, frag if isinstance(frag, str)
+                       else json.dumps(frag, indent=2, ensure_ascii=False))
+        except OSError as e:
+            return err(args, f"写 {args.out} 失败: {e}", 2)
+        return emit(args, True, {"out": args.out, "kernel": args.kernel,
+                                 "kind": args.kind, "notes": notes,
+                                 "requires": requires},
+                    f"已写 {args.out} (600)")
+    data = {"fragment": frag, "notes": notes, "requires": requires}
+    return emit(args, True, data,
+                frag if isinstance(frag, str)
+                else json.dumps(frag, indent=2, ensure_ascii=False))
+
+def cmd_health(args):
+    c = load_creds()
+    if not c:
+        return err(args, "无凭据", 3)
+    try:
+        validate_creds(c, "sing-box")
+    except CredError as e:
+        return err(args, str(e), 2)
+    sb = os.environ.get("WARP_CORE_SINGBOX_BIN", "sing-box")
+    if not (shutil.which(sb) or Path(sb).is_file()):
+        return err(args, f"找不到 sing-box 二进制({sb}), health 需要它起隔离实例; "
+                         "装 sing-box 或设 WARP_CORE_SINGBOX_BIN", 2)
+    port = args.socks_port
+    if not (1 <= port <= 65535):
+        return err(args, f"--socks-port 不合法: {port}", 2)
+    frag, _, _ = outbound_fragment("sing-box", c)
+    cfg = {"log": {"level": "warn"},
+           "dns": {"servers": [{"type": "https", "tag": "warp-dns",
+                                "server": "1.1.1.1", "detour": "warp"},
+                               {"type": "local", "tag": "local"}],
+                   "rules": [{"domain": ["engage.cloudflareclient.com"],
+                              "server": "local"}],
+                   "final": "warp-dns"},
+           "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1",
+                         "listen_port": port}],
+           "outbounds": [{"type": "direct", "tag": "direct"}],
+           "route": {"rules": [{"inbound": ["in"], "outbound": "warp"}],
+                     "final": "direct",
+                     "default_domain_resolver": "local"}}
+    cfg.update(frag)
+    d = home() / "runtime"; d.mkdir(parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    cfgp = d / "health-sb.json"
+    _write_600(cfgp, json.dumps(cfg))
+    logp = d / "health-sb.log"
+    _write_600(logp, "")
+    try:
+        proc = subprocess.Popen([sb, "run", "-c", str(cfgp)],
+                                stdout=open(logp, "w"), stderr=subprocess.STDOUT)
+    except OSError as e:
+        return err(args, f"sing-box 起不来: {e}", 1)
+    try:
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                tail = re.sub(r"\x1b\[[0-9;]*m", "",
+                              logp.read_text(errors="ignore")).strip().splitlines()
+                return err(args, f"隔离 sing-box 已退出(rc={proc.returncode}): "
+                                 + " | ".join(tail[-3:]), 1)
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.3)
+        else:
+            return err(args, f"隔离 sing-box 8s 内未监听 127.0.0.1:{port}", 1)
+        out = subprocess.run(["curl", "-s", "-m", "15", "--socks5-hostname",
+                              f"127.0.0.1:{port}",
+                              "https://www.cloudflare.com/cdn-cgi/trace"],
+                             capture_output=True, text=True, timeout=20)
+        trace = dict(l.split("=", 1) for l in out.stdout.splitlines() if "=" in l)
+        if not trace:
+            return err(args, f"经 WARP 取 trace 失败(curl rc={out.returncode}): "
+                             f"{out.stderr.strip()[:200]}", 1)
+        ok = trace.get("warp") == "on" and ":" not in trace.get("ip", ":")
+        ip = trace.get("ip", "")
+        data = {"warp_on": ok, "exit_ip": ip,
+                "exit_family": "ipv6" if ":" in ip else "ipv4",
+                "loc": trace.get("loc", "")}
+        return emit(args, ok, data,
+                    f"warp={'on' if ok else 'off'} exit={ip}", 0 if ok else 1)
+    finally:
+        proc.terminate()
+        try: proc.wait(timeout=5)
+        except Exception: proc.kill()
+
+def parse_ssh_ports(ss_output):
+    ports = set()
+    for m in re.finditer(r":(\d+)\s", ss_output):
+        ports.add(int(m.group(1)))
+    return ports
+
+def _run(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return r.stdout.strip(), ""
+    except Exception as e:
+        return "", str(e)
+
+def cmd_doctor(args):
+    checks = []
+    c = load_creds()
+    checks.append({"name": "credentials", "ok": bool(c)})
+    if c:
+        try:
+            validate_creds(c)
+            checks.append({"name": "cred_fields", "ok": True})
+        except CredError as e:
+            checks.append({"name": "cred_fields", "ok": False, "detail": str(e)})
+        checks.append({"name": "cred_perm_600",
+                       "ok": oct(cred_path().stat().st_mode)[-3:] == "600"})
+    routes, rerr = _run(["ip", "route", "show", "default"])
+    checks.append({"name": "default_route_present_not_warp",
+                   "ok": bool(routes) and "warp" not in routes and "wg" not in routes,
+                   "detail": routes or rerr or "无默认路由"})
+    # SSH 端口与 sing-box 是环境相关项: 缺失只 WARN 不判 doctor 失败
+    # (普通机器没有 2222/22222 或没装 sing-box 时注册/生成仍可用)
+    try:
+        want_ssh = {int(x) for x in os.environ.get(
+            "WARP_CORE_SSH_PORTS", "22,2222,22222").split(",") if x.strip()}
+    except ValueError:
+        want_ssh = {22, 2222, 22222}
+    ss_out, serr = _run(["ss", "-tln"])
+    ports = parse_ssh_ports(ss_out)
+    checks.append({"name": "ssh_listeners", "level": "warn",
+                   "ok": want_ssh <= ports,
+                   "detail": "监听 " + (",".join(
+                       str(p) for p in sorted(ports & want_ssh)) or "无")
+                   + f"; 期望 {','.join(str(p) for p in sorted(want_ssh))}"
+                   + (f"; {serr}" if serr else "")})
+    sb = os.environ.get("WARP_CORE_SINGBOX_BIN", "sing-box")
+    checks.append({"name": "sing_box_bin_for_health", "level": "warn",
+                   "ok": bool(shutil.which(sb) or Path(sb).is_file()),
+                   "detail": sb + "(缺失时 health 不可用, 注册/生成不受影响)"})
+    for x in checks:
+        x.setdefault("level", "fail")
+    ok = all(x["ok"] for x in checks if x["level"] == "fail")
+    return emit(args, ok, {"checks": checks},
+                "\n".join(
+                    f"{'PASS' if x['ok'] else 'WARN' if x['level'] == 'warn' else 'FAIL'}"
+                    f" {x['name']}"
+                    + (f" ({x['detail']})" if x.get("detail") else "")
+                    for x in checks),
+                0 if ok else 1)
+
+def _probe_warp(probe_socks, probe_url, timeout=10):
+    """经 probe socks(直连 warp endpoint)真查出口: warp=on 且 IPv4 才健康。"""
+    try:
+        out = subprocess.run(["curl", "-s", "-m", str(timeout),
+                              "--socks5-hostname", probe_socks, probe_url],
+                             capture_output=True, text=True, timeout=timeout + 5)
+    except Exception as e:
+        return False, "", f"probe 执行失败: {e}"
+    trace = dict(l.split("=", 1) for l in out.stdout.splitlines() if "=" in l)
+    ip = trace.get("ip", "")
+    ok = trace.get("warp") == "on" and bool(ip) and ":" not in ip
+    return ok, ip, ("" if ok else f"warp={trace.get('warp')} ip={ip} rc={out.returncode}")
+
+def _api(api, method, path, body=None):
+    req = urllib.request.Request(api.rstrip("/") + path, method=method)
+    secret = os.environ.get("WARP_WATCHDOG_API_SECRET", "")
+    if secret:
+        req.add_header("Authorization", f"Bearer {secret}")
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, data=data, timeout=10) as r:
+        raw = r.read().decode()
+        return json.loads(raw) if raw.strip() else {}
+
+def cmd_watchdog(args):
+    """sing-box / HY2 feeder 的 fail-open 切换器: selector 默认 warp,
+    watchdog 真查 WARP 出口, 连续失败切 direct-v4, 连续恢复切回 warp。
+    状态写 --state-file(JSON), 每轮日志一行(时间/健康/出口/当前选择/动作)。"""
+    import urllib.parse
+    fail_th = 1 if args.once else max(1, args.fail_threshold)
+    rec_th = 1 if args.once else max(1, args.recover_threshold)
+    state = {"selector": args.selector, "current": None, "healthy": None,
+             "exit_ip": "", "consec_fail": 0, "consec_ok": 0,
+             "switches": 0, "last_switch_at": None, "updated_at": None}
+    if args.state_file and Path(args.state_file).is_file():
+        try:
+            state.update(json.loads(Path(args.state_file).read_text()))
+        except Exception:
+            pass
+    def log(msg):
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}"
+        print(line, flush=True)
+        if args.log_file:
+            with open(args.log_file, "a") as f:
+                f.write(line + chr(10))
+    def save():
+        state["updated_at"] = int(time.time())
+        if args.state_file:
+            Path(args.state_file).parent.mkdir(parents=True, exist_ok=True)
+            _write_600(args.state_file, json.dumps(state, ensure_ascii=False))
+    cycles = 0
+    while True:
+        cycles += 1
+        ok, ip, why = _probe_warp(args.probe_socks, args.probe_url,
+                                  getattr(args, 'probe_timeout', 6))
+        state["healthy"] = ok
+        state["exit_ip"] = ip
+        if ok:
+            state["consec_ok"] += 1
+            state["consec_fail"] = 0
+        else:
+            state["consec_fail"] += 1
+            state["consec_ok"] = 0
+        desired = None
+        if not ok and state["consec_fail"] >= fail_th:
+            desired = args.direct_value
+        elif ok and state["consec_ok"] >= rec_th:
+            desired = args.warp_value
+        action = "none"
+        try:
+            cur = _api(args.api, "GET",
+                       "/proxies/" + urllib.parse.quote(args.selector)).get("now")
+            state["current"] = cur
+            if desired and cur != desired:
+                _api(args.api, "PUT",
+                     "/proxies/" + urllib.parse.quote(args.selector),
+                     {"name": desired})
+                state["current"] = desired
+                state["switches"] += 1
+                state["last_switch_at"] = int(time.time())
+                action = f"switch {cur}->{desired}"
+        except Exception as e:
+            action = f"api-error {e}"
+            save()
+            log(f"healthy={ok} exit={ip or '-'} current={state['current']} "
+                f"fail={state['consec_fail']} okc={state['consec_ok']} action={action} {why}")
+            if args.once:
+                return err(args, f"watchdog API 失败: {e}", 1)
+        save()
+        log(f"healthy={ok} exit={ip or '-'} current={state['current']} "
+            f"fail={state['consec_fail']} okc={state['consec_ok']} action={action}"
+            + (f" ({why})" if why else ""))
+        if args.once or (args.max_cycles and cycles >= args.max_cycles):
+            break
+        time.sleep(max(1, args.interval))
+    return emit(args, True, state,
+                f"watchdog current={state['current']} healthy={state['healthy']} "
+                f"exit={state['exit_ip']}")
+
+
+CAPS = ["register", "import", "license", "status", "health", "egress-ip",
+        "gen.outbound", "gen.route", "gen.route.domains", "gen.dns",
+        "doctor", "capabilities", "menu",
+        "egress.mark", "fail-mode.open.mihomo", "fail-mode.open.xray",
+        "fail-mode.open.sing-box-watchdog", "fail-mode.open.hy2-feeder-watchdog",
+        "fail-mode.open.default", "fail-mode.closed",
+        "landing-failover.xray", "landing-failover.mihomo",
+        "landing-failover.default-on", "watchdog",
+        "ip-preference.default-ipv4", "ip-preference.dual", "ip-preference.ipv4",
+        "ip-preference.ipv6",
+        "kernel.sing-box", "kernel.xray", "kernel.mihomo", "kernel.hy2-socks"]
+
+def cmd_menu(args):
+    """真交互菜单: 读 stdin 逐行选择, EOF/0 退出。非交互场景用子命令 --json。"""
+    sub = argparse.Namespace(json=False)
+    while True:
+        print("\nwarp-core 菜单")
+        print(" 1 状态  2 注册  3 健康/出口  4 doctor  5 生成出站片段  6 生成路由片段  0 退出")
+        try:
+            choice = input("选择: ").strip()
+        except EOFError:
+            print()
+            return 0
+        if choice in ("0", "q", "exit"):
+            return 0
+        elif choice == "1":
+            cmd_status(sub)
+        elif choice == "2":
+            a = argparse.Namespace(json=False, force=False)
+            if load_creds():
+                try:
+                    if input("已有凭据, 重新注册会换新账号, 输入 yes 继续: ").strip() != "yes":
+                        print("已取消"); continue
+                except EOFError:
+                    return 0
+                a.force = True
+            cmd_register(a)
+        elif choice == "3":
+            cmd_health(argparse.Namespace(json=False, socks_port=40099))
+        elif choice == "4":
+            cmd_doctor(sub)
+        elif choice in ("5", "6"):
+            try:
+                kernel = input(f"内核 {KERNELS}: ").strip()
+                inbound = input("入站 tag [node01]: ").strip() or "node01" \
+                    if choice == "6" else "node01"
+            except EOFError:
+                return 0
+            if kernel not in KERNELS:
+                print(f"内核不合法: {kernel}"); continue
+            # 片段含私钥: 写 600 文件不打终端, 避免私钥回显进日志/截图
+            kind = "outbound" if choice == "5" else "route"
+            runtime = home() / "runtime"
+            runtime.mkdir(parents=True, exist_ok=True)
+            os.chmod(runtime, 0o700)
+            ext = "yaml" if kernel in ("mihomo",) else "json"
+            out = runtime / f"menu-{kind}-{kernel}.{ext}"
+            cmd_gen(argparse.Namespace(
+                json=False, kind=kind,
+                kernel=kernel, tag="warp", inbound_tag=inbound, egress="warp",
+                landing_tag="landing", fail_mode="open", socks_port=40001,
+                ip_preference="ipv4", out=str(out)))
+        else:
+            print(f"不认识的选择: {choice}")
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="warp-core", description="独立 WARP 落地模块")
+    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p.add_argument("--version", action="version", version=VERSION)
+    sub = p.add_subparsers(dest="cmd")
+    def add(name, **kw):
+        sp = sub.add_parser(name, **kw)
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        return sp
+    for name in ("status", "health", "egress-ip", "doctor", "capabilities", "menu"):
+        sp = add(name)
+        if name in ("health", "egress-ip"):
+            sp.add_argument("--socks-port", type=int, default=40099)
+    sp = add("register"); sp.add_argument("--force", action="store_true")
+    sp = add("import"); sp.add_argument("--account-file", required=True)
+    sp.add_argument("--private-key-file", required=True)
+    sp = add("license"); sp.add_argument("--license-file")
+    sp = add("watchdog")
+    sp.add_argument("--api", required=True, help="sing-box clash_api 地址 http://127.0.0.1:PORT")
+    sp.add_argument("--selector", default="warp-fallback")
+    sp.add_argument("--warp-value", default="warp")
+    sp.add_argument("--direct-value", default="warp-direct-v4")
+    sp.add_argument("--probe-socks", required=True,
+                    help="直连 warp endpoint 的 probe socks host:port")
+    sp.add_argument("--probe-url", default="https://www.cloudflare.com/cdn-cgi/trace")
+    sp.add_argument("--interval", type=int, default=5)
+    sp.add_argument("--probe-timeout", type=int, default=6)
+    sp.add_argument("--fail-threshold", type=int, default=2)
+    sp.add_argument("--recover-threshold", type=int, default=2)
+    sp.add_argument("--state-file")
+    sp.add_argument("--log-file")
+    sp.add_argument("--once", action="store_true", help="单次判定立即切换")
+    sp.add_argument("--max-cycles", type=int, default=0)
+    sp = add("gen"); sp.add_argument("kind", choices=["outbound", "route", "dns"])
+    sp.add_argument("--kernel", required=True, choices=KERNELS)
+    sp.add_argument("--tag", default="warp")
+    sp.add_argument("--inbound-tag", default="node01")
+    sp.add_argument("--egress", choices=["warp", "landing", "direct"], default="warp",
+                    help="节点标记出口; 域名名单规则目标恒为 warp")
+    sp.add_argument("--domains", action="append", default=[],
+                    help="域名名单(逗号分隔, 可重复): 名单内域名走 WARP, 优先级高于节点标记")
+    sp.add_argument("--domains-file", help="域名名单文件, 一行一个, # 注释")
+    sp.add_argument("--landing-first", action="store_true",
+                    help="同入站落地规则排最前(遮蔽域名/标记), 仅节点有落地链时用")
+    sp.add_argument("--domain-format", choices=["suffix", "rule-set"], default="suffix",
+                    help="sing-box 域名规则形式: domain_suffix 或 inline rule-set")
+    sp.add_argument("--landing-tag", default="landing")
+    sp.add_argument("--fail-mode", choices=["open", "closed"], default="open",
+                    help="open=默认, WARP 坏自动回原 IPv4 恢复切回; closed=坏时不通不泄漏")
+    sp.add_argument("--landing-failover", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="落地故障自动切 WARP(默认开, xray/mihomo; sing-box/hy2 明确报错)")
+    sp.add_argument("--ip-preference", choices=["dual", "ipv4", "ipv6"], default="ipv4",
+                    help="ipv4=默认严格单族只走 WARP IPv4 不暴露服务器 IPv6; "
+                         "dual/ipv6 保留可配置")
+    sp.add_argument("--socks-port", type=int, default=40001)
+    sp.add_argument("--out")
+    args = p.parse_args(argv)
+    args.json = getattr(args, "json", False)
+    if not args.cmd:
+        if args.json:
+            return err(args, "缺子命令, 见 capabilities", 2)
+        p.print_help(); return 2
+    try:
+        if args.cmd == "capabilities":
+            return emit(args, True, {"capabilities": CAPS, "version": VERSION},
+                        "\n".join(CAPS))
+        if args.cmd == "register": return cmd_register(args)
+        if args.cmd == "import": return cmd_import(args)
+        if args.cmd == "license": return cmd_license(args)
+        if args.cmd == "status": return cmd_status(args)
+        if args.cmd in ("health", "egress-ip"): return cmd_health(args)
+        if args.cmd == "gen": return cmd_gen(args)
+        if args.cmd == "watchdog": return cmd_watchdog(args)
+        if args.cmd == "doctor": return cmd_doctor(args)
+        if args.cmd == "menu": return cmd_menu(args)
+    except CredError as e:
+        return err(args, str(e), 2)
+    except OSError as e:
+        return err(args, f"系统错误: {e}", 2)
+    return 2
+
+if __name__ == "__main__":
+    sys.exit(main())
